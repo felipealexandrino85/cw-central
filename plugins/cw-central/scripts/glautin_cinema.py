@@ -455,8 +455,17 @@ def alinhar(grafia, medidas):
             t0, t1 = float(medidas[b0]["t"]), float(medidas[b1 - 1]["e"])
             d = max(0.05, (t1 - t0) / (a1 - a0))
             out += [{"w": grafia[a0 + k]["w"], "t": t0 + k * d, "e": t0 + (k + 1) * d} for k in range(a1 - a0)]
-        elif op == "delete":   # sem medida: fica com o tempo da grafia, sem passar da vizinha
-            out += [dict(w, t=float(w["t"]), e=float(w["e"])) for w in grafia[a0:a1]]
+        elif op == "delete":   # sem medida: espalha entre as vizinhas medidas (o tempo da grafia é o atrasado do Titeu)
+            n, ini = a1 - a0, (out[-1]["e"] if out else None)
+            fim = float(medidas[b0]["t"]) if b0 < len(medidas) else None
+            if ini is not None and fim is not None and fim - ini >= 0.05 * n:
+                d = (fim - ini) / n
+                out += [dict(w, t=ini + k * d, e=ini + (k + 1) * d) for k, w in enumerate(grafia[a0:a1])]
+            else:   # na ponta (sem uma das vizinhas): tempo da grafia, sem passar da próxima medida
+                for k, w in enumerate(grafia[a0:a1]):
+                    t = float(w["t"]) if fim is None else min(float(w["t"]), fim - 0.05 * (n - k))
+                    e = float(w["e"]) if fim is None else min(float(w["e"]), fim - 0.05 * (n - k - 1))
+                    out.append(dict(w, t=t, e=max(e, t + 0.05)))
     for k in range(1, len(out)):   # a ordem é a da fala (a medição às vezes troca a ordem); o tempo nunca anda para trás
         out[k]["t"] = max(out[k]["t"], out[k - 1]["t"] + 0.05)
         out[k]["e"] = max(out[k]["e"], out[k]["t"] + 0.05)
@@ -529,12 +538,13 @@ def render(plano_path):
     leg_cache = {}
     dec = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", "-i", str(video), "-vf", "scale={}:{}".format(W, H), "-f", "rawvideo",
                             "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
+    parcial = saida.with_name(saida.stem + ".parcial" + saida.suffix)   # só vira o arquivo final se tudo der certo
     enc = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "{}x{}".format(W, H),
                             "-r", "{:.6f}".format(fps), "-i", "-", "-i", str(video), "-map", "0:v", "-map", "1:a?", "-c:v", "libx264",
                             "-preset", "medium", "-crf", "16", "-pix_fmt", "yuv420p",
                             # fade de 0,3 s no fim: o corte nunca termina com a voz seca no último quadro (lote 66)
                             "-af", "afade=t=out:st={:.3f}:d=0.3".format(max(0.0, dur - 0.3)), "-c:a", "aac", "-b:a", "192k",
-                            "-shortest", str(saida)],
+                            "-shortest", str(parcial)],
                            stdin=subprocess.PIPE)
     k, n_quadro = 0, W * H * 3
     try:
@@ -585,13 +595,19 @@ def render(plano_path):
                     pw.desenha(cv, W / 2, y, us[i][0] - .08, t, passo=0, dur=.08)
             enc.stdin.write(cv.convert("RGB").tobytes())
             k += 1
-    finally:
-        enc.stdin.close()
-        enc.wait()
-        dec.stdout.close()
-        dec.wait()
-    if enc.returncode or not saida.exists():
-        raise SystemExit("render do Glautin (cinema) falhou")
+    except BaseException:   # erro no meio: nada de mp4 truncado no lugar do final nem ffmpeg sobrando
+        enc.kill()
+        dec.kill()
+        parcial.unlink(missing_ok=True)
+        raise
+    enc.stdin.close()
+    enc.wait()
+    dec.stdout.close()
+    dec.wait()
+    if enc.returncode or dec.returncode or not parcial.exists():   # vídeo de entrada estragado também falha (não sai "ok" pela metade)
+        parcial.unlink(missing_ok=True)
+        raise SystemExit("render do Glautin (cinema) falhou" + (" ao ler o vídeo" if dec.returncode else ""))
+    os.replace(parcial, saida)
     print(json.dumps({"ok": True, "quadros": k, "eventos": [(round(ev.e["de"], 1), ev.e["fundo"], [f["texto"] for f in ev.e["forte"]]) for ev in evs],
                       "linha": round(linha, 3), "saida": str(saida)}, ensure_ascii=False))
 

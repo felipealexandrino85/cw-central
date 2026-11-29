@@ -23,6 +23,7 @@ Configuração (a primeira que existir vence):
 Demandas aparecem como D-0001; nos comandos, --id aceita 12 ou D-0012.
 """
 import argparse
+import http.client
 import json
 import os
 import re
@@ -86,9 +87,14 @@ def rpc(funcao, timeout=TIMEOUT_S, **params):
         except (ValueError, AttributeError):
             msg = None
         raise ErroCentral(msg or "central respondeu HTTP {}".format(e.code))
-    except (urllib.error.URLError, OSError) as e:
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
         raise ErroCentral("sem conexão com a central ({})".format(getattr(e, "reason", e)))
-    return json.loads(texto)
+    except UnicodeDecodeError:
+        raise ErroCentral("a central respondeu algo que não é texto")
+    try:
+        return json.loads(texto)
+    except ValueError:
+        raise ErroCentral("a central respondeu algo que não é JSON: {}".format(texto[:120]))
 
 
 def id_num(valor):

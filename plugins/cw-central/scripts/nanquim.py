@@ -779,91 +779,103 @@ def render(plano_path):
                                stdout=subprocess.PIPE)
         vinheta = mascara_vinheta() if inspirador else None
         canais = 3 if inspirador else 1
+        parcial = Path(saida).with_name(Path(saida).stem + ".parcial" + Path(saida).suffix)   # só vira o arquivo final se tudo der certo
         enc = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "{}x{}".format(W, H), "-r", str(FPS),
                                 "-i", "-", "-i", str(audio), "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-                                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-shortest", "-movflags", "+faststart", str(saida)],
+                                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-shortest", "-movflags", "+faststart", str(parcial)],
                                stdin=subprocess.PIPE)
-        sw, sh = 1920, 1080
-        ultimo = None
-        for n in range(nframes):
-            T = n / FPS
-            quadro = np.zeros((H, W, 3), np.uint8)
-            if n < n_img:
-                buf = dec.stdout.read(sw * sh * canais)
-                if len(buf) == sw * sh * canais:
-                    ultimo = np.frombuffer(buf, np.uint8).reshape((sh, sw, 3) if inspirador else (sh, sw))
-                if ultimo is not None:
-                    x, y, cw, ch = jan[min(n, len(jan) - 1)]
-                    if inspirador:
-                        rec = Image.fromarray(ultimo[int(y):int(y + ch), int(x):int(x + cw)]).resize((FW, FH), Image.BILINEAR)
-                        rec = Image.fromarray(grade_cinema(np.asarray(rec), vinheta))
-                        faixa = rec.convert("RGBA")
-                    else:
-                        rec = Image.fromarray(lut[ultimo]).crop((int(x), int(y), int(x + cw), int(y + ch))).resize((FW, FH), Image.BILINEAR)
-                        faixa = Image.merge("RGB", (rec, rec, rec)).convert("RGBA")
-                    card["ultima"] = rec   # fundo do CTA: o último quadro da faixa, sem legenda
-                else:
-                    faixa = Image.new("RGBA", (FW, FH), (0, 0, 0, 255))
-                b = next((b for b in blocos if b["de"] <= T < b["ate"] and b["lay"]), None)
-                if b:
-                    for p in b["lay"]:
-                        u = T - (p["i"] - 0.03)
-                        if u < 0:
-                            continue
-                        im, dx, dy = spr(p["t"], p["tam"], p.get("cor", BRANCO))
-                        px, py = b["x0"] + p["x"] - dx, b["y0"] + p["y"] - dy - topo_maiuscula(p["tam"])
-                        if p["grande"]:   # desfoque que se resolve em ~4 quadros, com escala 105% → 100%
-                            q = clamp(u / (4 / FPS))
-                            if q < 1:
-                                esc = 1.05 - 0.05 * q
-                                im2 = im.resize((round(im.width * esc), round(im.height * esc)), Image.BILINEAR)
-                                im2 = im2.filter(ImageFilter.GaussianBlur(9 * (1 - q)))
-                                a = im2.getchannel("A").point(lambda v, q=q: int(v * clamp(0.35 + q)))
-                                im2.putalpha(a)
-                                px -= (im2.width - im.width) / 2
-                                py -= (im2.height - im.height) / 2
-                                im = im2
-                        else:   # entra seca, com fade de 2 quadros
-                            q = clamp(u / (2 / FPS) + 0.5)
-                            if q < 1:
-                                im = im.copy()
-                                im.putalpha(im.getchannel("A").point(lambda v, q=q: int(v * q)))
-                        faixa.alpha_composite(im, dest=(max(0, round(px)), max(0, round(py)))) if px >= 0 and py >= 0 else \
-                            faixa.alpha_composite(im.crop((max(0, -round(px)), max(0, -round(py)), im.width, im.height)),
-                                                  dest=(max(0, round(px)), max(0, round(py))))
-                # abertura em fenda: máscara que revela, de 50 px até a faixa cheia, linear (quadros 0-1 pretos). Vem DEPOIS da
-                # legenda: a abertura fica por cima de tudo, a legenda só aparece onde a fenda já abriu (Felipe, 05/11/2026)
-                if n < 2 + ABRE:
-                    if n < 2:
-                        faixa = Image.new("RGBA", (FW, FH), (0, 0, 0, 255))
-                    else:
-                        h_ab = round(50 + (FH - 50) * (n - 2) / ABRE)
-                        m = Image.new("L", (FW, FH), 0)
-                        ImageDraw.Draw(m).rectangle((0, (FH - h_ab) // 2, FW, (FH + h_ab) // 2), fill=255)
-                        preto = Image.new("RGBA", (FW, FH), (0, 0, 0, 255))
-                        preto.paste(faixa, (0, 0), m)
-                        faixa = preto
-                quadro[FY:FY + FH] = np.asarray(faixa.convert("RGB"))
-            else:   # card: o último quadro desfocado atrás, o convite em máquina de escrever e o botão "Seguir" sendo clicado
-                if "fundo" not in card:
-                    card["fundo"] = fundo_card(card.get("ultima"))
+        try:
+            sw, sh = 1920, 1080
+            ultimo, curtos = None, 0
+            for n in range(nframes):
+                T = n / FPS
                 quadro = np.zeros((H, W, 3), np.uint8)
-                quadro[FY:FY + FH] = np.asarray(desenha_card(card["fundo"], T - fim_img))
-            if marca is not None:
-                im, mx, my = marca
-                reg = quadro[my:my + im.shape[0], mx:mx + im.shape[1]].astype(np.float32)
-                al = im[..., 3:4] / 255.0
-                quadro = np.array(quadro)
-                quadro[my:my + im.shape[0], mx:mx + im.shape[1]] = (reg * (1 - al) + im[..., :3] * al).astype(np.uint8)
-            enc.stdin.write(quadro.tobytes())
-            if n % 150 == 0:
-                print("quadro {}/{}".format(n, nframes), flush=True)
-        enc.stdin.close()
-        enc.wait()
-        dec.stdout.close()
-        dec.wait()
-    if enc.returncode:
-        raise SystemExit("ffmpeg falhou ao gravar " + str(saida))
+                if n < n_img:
+                    buf = dec.stdout.read(sw * sh * canais)
+                    if len(buf) == sw * sh * canais:
+                        ultimo = np.frombuffer(buf, np.uint8).reshape((sh, sw, 3) if inspirador else (sh, sw))
+                    else:
+                        curtos += 1
+                    if ultimo is not None:
+                        x, y, cw, ch = jan[min(n, len(jan) - 1)]
+                        if inspirador:
+                            rec = Image.fromarray(ultimo[int(y):int(y + ch), int(x):int(x + cw)]).resize((FW, FH), Image.BILINEAR)
+                            rec = Image.fromarray(grade_cinema(np.asarray(rec), vinheta))
+                            faixa = rec.convert("RGBA")
+                        else:
+                            rec = Image.fromarray(lut[ultimo]).crop((int(x), int(y), int(x + cw), int(y + ch))).resize((FW, FH), Image.BILINEAR)
+                            faixa = Image.merge("RGB", (rec, rec, rec)).convert("RGBA")
+                        card["ultima"] = rec   # fundo do CTA: o último quadro da faixa, sem legenda
+                    else:
+                        faixa = Image.new("RGBA", (FW, FH), (0, 0, 0, 255))
+                    b = next((b for b in blocos if b["de"] <= T < b["ate"] and b["lay"]), None)
+                    if b:
+                        for p in b["lay"]:
+                            u = T - (p["i"] - 0.03)
+                            if u < 0:
+                                continue
+                            im, dx, dy = spr(p["t"], p["tam"], p.get("cor", BRANCO))
+                            px, py = b["x0"] + p["x"] - dx, b["y0"] + p["y"] - dy - topo_maiuscula(p["tam"])
+                            if p["grande"]:   # desfoque que se resolve em ~4 quadros, com escala 105% → 100%
+                                q = clamp(u / (4 / FPS))
+                                if q < 1:
+                                    esc = 1.05 - 0.05 * q
+                                    im2 = im.resize((round(im.width * esc), round(im.height * esc)), Image.BILINEAR)
+                                    im2 = im2.filter(ImageFilter.GaussianBlur(9 * (1 - q)))
+                                    a = im2.getchannel("A").point(lambda v, q=q: int(v * clamp(0.35 + q)))
+                                    im2.putalpha(a)
+                                    px -= (im2.width - im.width) / 2
+                                    py -= (im2.height - im.height) / 2
+                                    im = im2
+                            else:   # entra seca, com fade de 2 quadros
+                                q = clamp(u / (2 / FPS) + 0.5)
+                                if q < 1:
+                                    im = im.copy()
+                                    im.putalpha(im.getchannel("A").point(lambda v, q=q: int(v * q)))
+                            faixa.alpha_composite(im, dest=(max(0, round(px)), max(0, round(py)))) if px >= 0 and py >= 0 else \
+                                faixa.alpha_composite(im.crop((max(0, -round(px)), max(0, -round(py)), im.width, im.height)),
+                                                      dest=(max(0, round(px)), max(0, round(py))))
+                    # abertura em fenda: máscara que revela, de 50 px até a faixa cheia, linear (quadros 0-1 pretos). Vem DEPOIS da
+                    # legenda: a abertura fica por cima de tudo, a legenda só aparece onde a fenda já abriu (Felipe, 05/11/2026)
+                    if n < 2 + ABRE:
+                        if n < 2:
+                            faixa = Image.new("RGBA", (FW, FH), (0, 0, 0, 255))
+                        else:
+                            h_ab = round(50 + (FH - 50) * (n - 2) / ABRE)
+                            m = Image.new("L", (FW, FH), 0)
+                            ImageDraw.Draw(m).rectangle((0, (FH - h_ab) // 2, FW, (FH + h_ab) // 2), fill=255)
+                            preto = Image.new("RGBA", (FW, FH), (0, 0, 0, 255))
+                            preto.paste(faixa, (0, 0), m)
+                            faixa = preto
+                    quadro[FY:FY + FH] = np.asarray(faixa.convert("RGB"))
+                else:   # card: o último quadro desfocado atrás, o convite em máquina de escrever e o botão "Seguir" sendo clicado
+                    if "fundo" not in card:
+                        card["fundo"] = fundo_card(card.get("ultima"))
+                    quadro = np.zeros((H, W, 3), np.uint8)
+                    quadro[FY:FY + FH] = np.asarray(desenha_card(card["fundo"], T - fim_img))
+                if marca is not None:
+                    im, mx, my = marca
+                    reg = quadro[my:my + im.shape[0], mx:mx + im.shape[1]].astype(np.float32)
+                    al = im[..., 3:4] / 255.0
+                    quadro = np.array(quadro)
+                    quadro[my:my + im.shape[0], mx:mx + im.shape[1]] = (reg * (1 - al) + im[..., :3] * al).astype(np.uint8)
+                enc.stdin.write(quadro.tobytes())
+                if n % 150 == 0:
+                    print("quadro {}/{}".format(n, nframes), flush=True)
+            enc.stdin.close()
+            enc.wait()
+            dec.stdout.close()
+            dec.wait()
+        except BaseException:   # erro no meio: nada de mp4 truncado no lugar do final nem ffmpeg sobrando
+            enc.kill()
+            dec.kill()
+            parcial.unlink(missing_ok=True)
+            raise
+    if enc.returncode or curtos > FPS:   # mais de 1 s sem quadro do vídeo: a imagem ficaria parada e o render diria "ok"
+        parcial.unlink(missing_ok=True)
+        raise SystemExit("ffmpeg falhou ao gravar {}".format(saida) if enc.returncode else
+                         "o vídeo {} acabou antes da hora ({} quadros sem imagem): arquivo corrompido ou curto".format(video, curtos))
+    os.replace(parcial, saida)
     print("ok", saida)
 
 

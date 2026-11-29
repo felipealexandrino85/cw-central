@@ -50,11 +50,19 @@ def srv(acao, **dados):
 
 
 def ffprobe_dur(arq):
-    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(arq)], capture_output=True, text=True)
     try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(arq)], capture_output=True, text=True, timeout=120)
         return float(r.stdout.strip())
-    except ValueError:
+    except (ValueError, subprocess.TimeoutExpired):
         return None
+
+
+def gravar_atomico(caminho, texto):
+    """Grava ao lado e troca de uma vez: quem lê junto nunca pega o arquivo pela metade."""
+    caminho = Path(caminho)
+    tmp = caminho.with_name("{}.{}.{}.tmp".format(caminho.name, os.getpid(), threading.get_ident()))
+    tmp.write_text(texto, encoding="utf-8")
+    os.replace(tmp, caminho)
 
 
 def tem_gpu():
@@ -186,7 +194,10 @@ def transcrever_groq(audio, pasta, dur, aviso):
     from concurrent.futures import ThreadPoolExecutor
     import ferramentas_mcp
     pedaco, partes = 600, []
-    total = int((dur or 0) // pedaco) + 1
+    dur = dur or ffprobe_dur(audio)   # sem duração só o primeiro pedaço (10 min) seria transcrito
+    if not dur:
+        raise RuntimeError("não consegui medir a duração do áudio para transcrever")
+    total = int(dur // pedaco) + 1
     tmp = pasta / "pedacos"
     tmp.mkdir(exist_ok=True)
     feitos = [0]
@@ -247,19 +258,31 @@ def preparar(ep):
                 montagem = subprocess.run(["pgrep", "-a", "rclone"], capture_output=True, text=True, timeout=5).stdout
             except Exception:
                 montagem = "vfs-cache-mode full"
-            fator = 2 if "vfs-cache-mode full" in montagem else 1
+            fator = 2 if re.search(r"vfs-cache-mode[ =]full", montagem) else 1   # aceita --vfs-cache-mode full e =full
             gb, livre = origem.stat().st_size / 1e9, shutil.disk_usage(pasta).free / 1e9
             if livre < fator * gb + 10:
                 raise RuntimeError("sem espaço no servidor para copiar {:.0f} GB: precisa de {:.0f} GB livres e tem {:.0f} GB. "
                                    "Exclua pastas antigas na aba Servidor e peça de novo".format(gb, fator * gb + 10, livre))
-            tmp = bruto.with_suffix(".parcial")
-            shutil.copyfile(origem, tmp)
+            for velho in list(pasta.glob("bruto.parcial")) + list(pasta.glob("bruto-copiando.tmp")):
+                velho.unlink(missing_ok=True)   # sobra de cópia interrompida: ocupa disco e não pode virar o bruto
+            tmp = pasta / "bruto-copiando.tmp"   # fora do glob("bruto.*"): ninguém pega a cópia pela metade
+            try:
+                shutil.copyfile(origem, tmp)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
             tmp.replace(bruto)
         dur = ffprobe_dur(bruto)
         srv("episodio", id=eid, etapa="separando o áudio", progresso=15, duracao_s=round(dur or 0, 1))
         audio = pasta / "audio.wav"
-        if not audio.exists():
-            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(bruto), "-vn", "-ac", "1", "-ar", "16000", str(audio)], check=True)
+        if not audio.exists():   # grava ao lado e só renomeia no fim: áudio interrompido não vira transcrição sem o final
+            tmp_audio = pasta / "audio.parcial.wav"
+            try:
+                subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(bruto), "-vn", "-ac", "1", "-ar", "16000", str(tmp_audio)], check=True)
+            except BaseException:
+                tmp_audio.unlink(missing_ok=True)
+                raise
+            tmp_audio.replace(audio)
         transc = pasta / "transcricao.json"
         if not transc.exists() and os.environ.get("CW_TRANSCRICAO", "groq") == "groq":
             srv("episodio", id=eid, etapa="transcrevendo (whisper-large-v3 na Groq)", progresso=20)
@@ -386,9 +409,13 @@ def garantir_pasta_estilo(ep, estilo):
             r = subprocess.run([sys.executable, "-I", str(montar), str(W), "--sem-hooks"], capture_output=True, text=True, timeout=300)
             log("pasta do estilo montada de novo:", W, (r.stderr or r.stdout)[-200:])
     if W.exists():
-        aplicar_overrides(W, (estilo or {}).get("overrides") or {})
-        whisper_preciso(W)
+        with _LOCK_ESTILO:   # dois operários na mesma pasta não reescrevem os scripts ao mesmo tempo
+            aplicar_overrides(W, (estilo or {}).get("overrides") or {})
+            whisper_preciso(W)
     return W
+
+
+_LOCK_ESTILO = threading.Lock()
 
 
 def whisper_preciso(W):
@@ -402,7 +429,7 @@ def whisper_preciso(W):
         s = t.read_text(encoding="utf-8")
         novo = re.sub(r'("--model", default=")[\w.-]+(")', r"\g<1>" + modelo + r"\g<2>", s, count=1)
         if novo != s:
-            t.write_text(novo, encoding="utf-8")
+            gravar_atomico(t, novo)
             log("transcrição dos cortes com Whisper", modelo, "em", Path(W).name)
     except OSError as e:
         log("whisper_preciso:", e)
@@ -430,7 +457,7 @@ def aplicar_overrides(W, overrides):
             shutil.copy2(alvo, orig)
         alvo.parent.mkdir(parents=True, exist_ok=True)
         if not alvo.exists() or alvo.read_text(encoding="utf-8", errors="replace") != conteudo:
-            alvo.write_text(conteudo, encoding="utf-8")
+            gravar_atomico(alvo, conteudo)
         agora.add(cam)
     for cam in antes - agora:   # a versão nova não troca mais este arquivo: volta o original
         orig = W / ".originais" / cam
@@ -467,7 +494,13 @@ def cmd_porteiro():
         # conta por lote (CW_EST_HIGGS_ARQ); a pasta do episódio é reaproveitada entre lotes e não serve de contador
         orc, cont = int(os.environ.get("CW_EST_HIGGS") or 0), Path(os.environ.get("CW_EST_HIGGS_ARQ") or Path(pasta or "/tmp") / ".higgs_usados")
         cont.parent.mkdir(parents=True, exist_ok=True)
-        usados = int(cont.read_text()) if cont.exists() else 0
+        import fcntl
+        trava_h = open(str(cont) + ".trava", "w")   # 3 Claude do mesmo lote contam juntos: lê e grava sob trava
+        fcntl.flock(trava_h, fcntl.LOCK_EX)
+        try:
+            usados = int(cont.read_text() or 0) if cont.exists() else 0
+        except ValueError:
+            usados = 0
         try:
             sem_credito = time.time() - float((cont.parent / SEM_CREDITO.name).read_text()) < 1800   # no gancho, BASE não vale (CW_ESTEIRA=1)
         except (OSError, ValueError):
@@ -475,10 +508,11 @@ def cmd_porteiro():
         if sem_credito:
             motivo = "a conta do Higgsfield está sem créditos; siga sem gerar e diga nas notas que faltou crédito"
         elif usados < orc:
-            cont.write_text(str(usados + 1))
+            gravar_atomico(cont, str(usados + 1))
             decisao, duro = "allow", False
         else:   # a mensagem diz a verdade: quem acabou foi o orçamento do lote, não a conta
             motivo = "o orçamento de Higgsfield deste lote acabou ({}/{} gerações); siga sem gerar e diga isso nas notas".format(usados, orc)
+        trava_h.close()
     if decisao != "allow":
         # sem ninguém para aprovar: ler e rodar programas do fluxo (venv, vch, node) passa; gravar/apagar/mover fora da pasta
         # e tudo que é "duro" (mandar para fora, instalar, administrador, senha) é recusado
@@ -503,6 +537,36 @@ def matar_grupo(proc):
         proc.kill()
     except OSError:
         pass
+
+
+def _run_com_prazo(*popenargs, input=None, capture_output=False, timeout=3 * 3600, check=False, **kw):
+    """subprocess.run da esteira: sempre com prazo (3 h se ninguém disser outro) e, no estouro, mata o grupo inteiro
+    (o ffmpeg filho do render.py não fica órfão gastando CPU nem prende o operário para sempre)."""
+    if capture_output:
+        kw["stdout"] = kw["stderr"] = subprocess.PIPE
+    if input is not None:
+        kw.setdefault("stdin", subprocess.PIPE)
+    kw.setdefault("start_new_session", True)
+    with subprocess.Popen(*popenargs, **kw) as proc:
+        try:
+            out, err = proc.communicate(input, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            matar_grupo(proc)
+            try:
+                proc.communicate(timeout=10)
+            except Exception:
+                pass
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+        except BaseException:
+            matar_grupo(proc)
+            raise
+        ret = proc.poll()
+    if check and ret:
+        raise subprocess.CalledProcessError(ret, proc.args, out, err)
+    return subprocess.CompletedProcess(proc.args, ret, out, err)
+
+
+subprocess.run = _run_com_prazo
 
 
 def devolver_higgs(arq):
@@ -744,7 +808,11 @@ def selecionar(lote, ep, estilo=None):
                        "JSON. Prefira trechos em que quem fala aparece no vídeo (o canal mostra a câmera do episódio).").format(n=lote["quantidade"], r=n_res)
         texto = claude(prompt, pasta, "opus", limite=2400, extra_dirs=extra)
         r = json_final(texto)
-        valido = lambda c: float(c.get("fim", 0)) > float(c.get("inicio", 0))
+        def valido(c):   # um corte com "fim": null (ou texto) sai da lista sem derrubar o lote inteiro
+            try:
+                return float(c.get("fim")) > float(c.get("inicio"))
+            except (TypeError, ValueError, AttributeError):
+                return False
         cortes = [c for c in r.get("cortes") or [] if valido(c)]
         if not cortes:   # critério apertado num episódio já muito usado: pede de novo, aceitando o melhor possível
             log("seleção do lote", lote["id"], "veio vazia, pedindo de novo:", (r.get("resumo") or "")[:200])
@@ -1844,13 +1912,20 @@ def fim_por_ideia(ep_id, cortes, pasta):
         return cortes
     for f in r.get("fins") or []:
         try:
-            c = cortes[int(f["i"])]
-        except (KeyError, IndexError, TypeError, ValueError):
+            i = int(f["i"])
+            if not 0 <= i < len(cortes):   # -1 mexeria no último corte
+                continue
+            c = cortes[i]
+        except (KeyError, TypeError, ValueError):
             continue
         if not f.get("muda") or not f.get("termina_em"):
             continue
         ini, fim = float(c["inicio"]), float(c["fim"])
         F = _achar_frase(ws, f["termina_em"], fim - 30, fim + 25)
+        pf = _achar_frase(ws, c.get("payoff"), ini, fim + 25) if c.get("payoff") else None
+        if F is not None and pf is not None and F < pf - 0.05:   # o payoff que estruturar garantiu continua dentro
+            log("fim pela ideia de", (c.get("titulo") or "")[:40], "não aplicado: cortaria o payoff")
+            continue
         if F is None or F < ini + 15 or F > fim + 16:
             log("fim pela ideia de", (c.get("titulo") or "")[:40], "não aplicado:", f.get("termina_em"), "(não achado ou fora do limite)")
             continue
@@ -3102,12 +3177,16 @@ def registrar_broll(W, cid, plan):
             fcntl.flock(trava, fcntl.LOCK_EX)
             try:
                 usados = json.loads(BROLL_REGISTRO.read_text())
-            except (OSError, ValueError):
+            except FileNotFoundError:
+                usados = {}
+            except ValueError:   # registro estragado: guarda uma cópia antes de recomeçar (o histórico não some sem rastro)
+                shutil.copy2(BROLL_REGISTRO, str(BROLL_REGISTRO) + ".estragado")
+                log("registro de b-roll estragado; cópia em", str(BROLL_REGISTRO) + ".estragado")
                 usados = {}
             for p in _arquivos_do_corte(Path(plan).parent, W):
                 if p.is_file():
                     usados[_sha_arq(p)] = {"corte": cid, "arquivo": p.name}
-            BROLL_REGISTRO.write_text(json.dumps(usados, ensure_ascii=False))
+            gravar_atomico(BROLL_REGISTRO, json.dumps(usados, ensure_ascii=False))
     except Exception as e:
         log("registro de b-roll do", cid, "falhou:", e)
 
@@ -4055,6 +4134,19 @@ def produzir_timeu(c, lote, ep, W, pasta, passo, higgs, janelas="", estilo=None)
             raise Falhou("{}: {}".format(nome, (r.stderr or r.stdout)[-400:]))
         return r.stdout
 
+    def regravar_graves():   # depois de uma correção que renderiza de novo: o aviso de defeito vale para o vídeo que sai
+        rodar("Revisão técnica", ["tools/gates.py", "work/{}/plan.json".format(cid), "--root", ".", "--video", "saida/{}_rascunho.mp4".format(cid),
+                                  "--json", "work/{}/gates.json".format(cid), "--replay"], ok=(0, 1, 2))
+        try:
+            g = json.loads((work / "gates.json").read_text())
+        except (OSError, ValueError):
+            g = {}
+        gr = [x.get("msg") or "" for x in g.get("gates") or [] if x.get("status") == "FAIL" and QC_GRAVE.search(x.get("msg") or "")]
+        if gr:
+            (work / "qc_grave.json").write_text(json.dumps(gr, ensure_ascii=False), encoding="utf-8")
+        else:
+            (work / "qc_grave.json").unlink(missing_ok=True)
+
     work = W / "work" / cid
     plan = work / "plan.json"
     (work / "conferencia.json").unlink(missing_ok=True)   # o resultado da conferência é desta rodada
@@ -4298,6 +4390,10 @@ def produzir_timeu(c, lote, ep, W, pasta, passo, higgs, janelas="", estilo=None)
         passo("Legenda fora do tempo da fala: encaixando na voz medida")   # a correção da IA não resolveu: tentativa mecânica
         rodar("Pontas e emendas", ["scripts/refinar_inicios.py", "work/{}/plan.json".format(cid)], ok=(0, 1))
         rodar("Pontas e emendas", ["scripts/encaixar_voz.py", "work/{}/plan.json".format(cid)], ok=(0, 1))
+        if trava:   # ajuste só de legenda: o encaixe não mexe nas pontas nem nos trechos do corte
+            desfeito = trava.aplicar()
+            if desfeito:
+                log("encaixe da legenda do", cid, "desfeito fora do pedido:", ", ".join(desfeito))
         sem_logo()
         rodar("Render da prévia", ["scripts/render.py", "work/{}/plan.json".format(cid), "--preview"], tempo=1800)
         rodar("Revisão técnica", ["tools/gates.py", "work/{}/plan.json".format(cid), "--root", ".", "--video", "saida/{}_rascunho.mp4".format(cid),
@@ -4391,6 +4487,7 @@ def produzir_timeu(c, lote, ep, W, pasta, passo, higgs, janelas="", estilo=None)
             rodar("Enquadramento", ["scripts/movimento.py", "work/{}/plan.json".format(cid)], ok=(0, 1))
             sem_logo()
             rodar("Render final", ["scripts/render.py", "work/{}/plan.json".format(cid), "--preview"], tempo=1800)
+            regravar_graves()
             rodar("Render final", ["scripts/render.py", "work/{}/plan.json".format(cid)], tempo=2400)
             motion()   # o render novo sai sem o motion do formato: aplica de novo antes de conferir
             limpar_final()
@@ -4432,6 +4529,7 @@ def produzir_timeu(c, lote, ep, W, pasta, passo, higgs, janelas="", estilo=None)
                 respeitar_editor(work)
                 limpar_shots(work)
                 rodar("Render da prévia", ["scripts/render.py", "work/{}/plan.json".format(cid), "--preview"], tempo=1800)
+                regravar_graves()
                 rodar("Render final", ["scripts/render.py", "work/{}/plan.json".format(cid)], tempo=2400)
                 motion()
                 limpar_final()
@@ -4953,6 +5051,7 @@ def _produzir(item):
                 if formato_nanquim(estilo):   # o modo Claude sairia no estilo do Titeu: melhor parar com o motivo
                     raise RuntimeError("Nanquim: " + str(e))
                 log("motor automático do corte", c["id"], "caiu para o modo Claude:", e)
+                (extra[0] / "work" / cid / "qc_grave.json").unlink(missing_ok=True)   # o aviso era do vídeo do automático, não do que o Claude vai fazer
                 passo("modo Claude (o automático parou em: {})".format(str(e)[:80]))
         texto = claude(PRODUCAO.format(cid=cid, inicio=float(c["inicio"]), fim=float(c["fim"]), bruto=bruto,
                                        transc=BASE / str(ep["id"]) / "transcricao.json", titulo=c["titulo"], gancho=c.get("gancho") or "",
@@ -5154,7 +5253,7 @@ def operario(n, so_ajuste=False):
     while True:
         try:
             item = srv("pegar_corte", so_ajuste=so_ajuste)
-        except central.ErroCentral as e:
+        except Exception as e:   # qualquer erro da central: espera e tenta de novo (o operário não pode morrer)
             log("operário", n, "central:", e)
             time.sleep(20)
             continue
@@ -5173,7 +5272,8 @@ def entregador():
     while True:
         try:
             aprovado = srv("pegar_aprovado")
-        except central.ErroCentral:
+        except Exception as e:   # qualquer erro da central: espera e tenta de novo (o entregador não pode morrer)
+            log("entregador, central:", e)
             aprovado = None
         if aprovado:
             try:

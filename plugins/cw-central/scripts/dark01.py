@@ -374,7 +374,8 @@ def cena_tipografia(cv, c, u):
     total = sum(alturas)
     drift = -16 * clamp(u / max(c["dur"], 0.1))
     yy = y - total / 2 + drift
-    tempos = c.get("tempos") or [0.1 + 0.45 * k for k in range(len(imgs))]
+    tempos = list(c.get("tempos") or [])   # plano com menos tempos que linhas: as que faltam entram no ritmo padrão
+    tempos += [0.1 + 0.45 * k for k in range(len(tempos), len(imgs))]
     for k, (im, grande, f) in enumerate(imgs):
         d = tempos[k]
         a, s = slam(u - d)
@@ -405,7 +406,8 @@ def cena_contador(cv, c, u):
         put(cv, im, W / 2, 965, clamp((u - 1.2) / 0.3))
     g = c.get("grafico")
     if g:
-        vals, rot = g["valores"], g.get("rotulos", [""] * len(g["valores"]))
+        vals = g["valores"]
+        rot = (list(g.get("rotulos") or []) + [""] * len(vals))[:len(vals)]   # rótulos faltando não derrubam o render
         x0, x1, base, alt = 151, 929, 1330, 165
         n = len(vals)
         gap = 43
@@ -795,6 +797,11 @@ def limpar_plano(plano, dur):
             except (KeyError, TypeError, ValueError):
                 continue
             g = c.get("grafico")
+            try:
+                if g:
+                    g["valores"] = [float(v) for v in g["valores"]]
+            except (KeyError, TypeError, ValueError):
+                g["valores"] = None
             if g and (not isinstance(g.get("valores"), list) or len(g["valores"]) < 2):
                 c.pop("grafico")
         if c["tipo"] == "comparacao" and not (c.get("linhas") and c.get("esq") and c.get("dir")):
@@ -930,135 +937,148 @@ def render(plano_path):
         dec = subprocess.Popen(["ffmpeg", "-v", "error", "-i", str(video), "-t", "{:.3f}".format(dur_main),
                                 "-vf", "fps={},scale=1080:608,eq=saturation=0.85".format(FPS), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
                                stdout=subprocess.PIPE)
+        parcial = saida.with_name(saida.stem + ".parcial" + saida.suffix)   # só vira o arquivo final se tudo der certo
         enc = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "{}x{}".format(W, H), "-r", str(FPS),
                                 "-i", "-", "-i", str(audio), "-map", "0:v", "-map", "1:a",
                                 "-vf", "noise=alls=6:allf=t,vignette=angle=PI/5",
                                 "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
-                                "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(saida)],
+                                "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(parcial)],
                                stdin=subprocess.PIPE)
         fbytes = 1080 * 608 * 3
-        ultimo = None
-        for n in range(nframes):
-            T = n / FPS
-            cv = bg.copy()
-            mostra_titulo = True
-            if T < gdur:   # gancho: o trecho mais forte rodando, câmera aproximando e a frase batendo palavra por palavra
-                buf = gdec.stdout.read(fbytes)
-                if len(buf) == fbytes:
-                    gult = Image.frombytes("RGB", (1080, 608), buf)
-                if gult is not None:
-                    desenha_pane(cv, gult, PANE["normal"], zoom=1.0 + 0.12 * ease_io(clamp(T / gdur)))
-                blk = next((b for b in gblocos if b[0] <= T < b[1]), None)
-                if blk:
-                    im, _ = cached(("gleg", blk[2]), lambda: rich(blk[2], fonte("anton", 112), 0.9 * W, sombra=True, entrelinha=1.0))
-                    a, sc = slam(T - blk[0], 0.2)
-                    put(cv, im, W / 2, 1255, a, sc)
-                if T < 0.1:   # flash branco no primeiro quadro
-                    cv.alpha_composite(Image.new("RGBA", (W, H), (255, 255, 255, round(230 * (1 - T / 0.1)))))
-                onda(cv, env, T)
-            elif T < off:   # rebobinar: as imagens voltam rápido até o começo da fala
-                u = (T - gdur) / est_dur
-                fr = rebob[min(len(rebob) - 1, int(u * len(rebob)))]
-                desenha_pane(cv, fr, PANE["normal"], zoom=1.12 - 0.12 * u)
-                lay = Image.new("RGBA", (W, 608), (0, 0, 0, 0))
-                dl = ImageDraw.Draw(lay)
-                for yy in range(int(rng.integers(0, 6)), 608, 6):
-                    dl.line((0, yy, W, yy), fill=(0, 0, 0, 90))
-                faixa_y = int(rng.integers(0, 560))
-                dl.rectangle((0, faixa_y, W, faixa_y + 26), fill=(255, 255, 255, 60))
-                cv.alpha_composite(lay, dest=(0, 538))
-                im, _ = cached(("rew",), lambda: rich("<< minutos antes", fonte("mono", 46), W, caixa_alta=True))
-                put(cv, im, 40, 538 + 50, 1 if int(T * 8) % 2 == 0 else 0.55, 1, "lm")
-                onda(cv, env, T, 0.5)
-            elif T < off + dur_main:
-                t = T - off
-                buf = dec.stdout.read(fbytes)
-                if len(buf) == fbytes:
-                    ultimo = Image.frombytes("RGB", (1080, 608), buf)
-                ativa = next((c for c in cenas if c["de"] <= t < c["ate"]), None)
-                est = estado_pane(cenas, t)
-                dim = 0.62 * clamp((t - ativa["de"]) / 0.4) if ativa and ativa["tipo"] == "contador" else 0
-                if ativa and ativa["tipo"] == "contador" and t > ativa["ate"] - 0.4:
-                    dim = 0.62 * clamp((ativa["ate"] - t) / 0.4)
-                duo = bool(ativa and ativa["tipo"] == "citacao")
-                fr = ultimo
-                if duo:
-                    fr = cached(("cit_fr", ativa["de"]), lambda: quadro_em(video, ativa.get("quadro", ativa["de"])))
-                if fr is not None:
-                    desenha_pane(cv, fr, est, zoom_em(zooms, t), dim, duo)
-                if ativa:
-                    CENAS[ativa["tipo"]](cv, ativa, t - ativa["de"])
-                # legenda
-                if not (ativa and ativa["tipo"] in SEM_LEGENDA):
-                    blk = next((b for b in legendas if b[0] <= t < b[1]), None)
+        try:
+            ultimo, curtos = None, 0
+            for n in range(nframes):
+                T = n / FPS
+                cv = bg.copy()
+                mostra_titulo = True
+                if T < gdur:   # gancho: o trecho mais forte rodando, câmera aproximando e a frase batendo palavra por palavra
+                    buf = gdec.stdout.read(fbytes)
+                    if len(buf) == fbytes:
+                        gult = Image.frombytes("RGB", (1080, 608), buf)
+                    if gult is not None:
+                        desenha_pane(cv, gult, PANE["normal"], zoom=1.0 + 0.12 * ease_io(clamp(T / gdur)))
+                    blk = next((b for b in gblocos if b[0] <= T < b[1]), None)
                     if blk:
-                        y, tam = lugar_legenda(ativa)
-                        im, _ = cached(("leg", blk[2], tam), lambda: rich(blk[2], fonte("mont", tam), 0.9 * W, sombra=True, entrelinha=1.06))
-                        u = t - blk[0]
-                        put(cv, im, W / 2, y, clamp(0.3 + u / 0.16 * 0.7), 0.88 + 0.12 * ease_back(clamp(u / 0.16)))
-                # nome do convidado, no canto de baixo do vídeo
-                if nome is not None and est[3] > 0.5:
-                    u = t - plano.get("nome_em", 3.0)
-                    if 0 <= u < 3.75:
-                        px, py, pw = est[0], est[1], est[2]
-                        im = nome if u >= 0.45 else nome.crop((0, 0, max(1, round(nome.width * ease_out(u / 0.45))), nome.height))
-                        put(cv, im, px + 24, py + pw * 9 / 16 - 24, clamp((3.75 - u) / 0.3) * est[3], 1, "lb")
-                # onda de áudio e barra de progresso (somem quando o gráfico ou a comparação ocupam a parte de baixo)
-                onda(cv, env, T)
-                barra_baixo(cv, t, dur_main, plano.get("rotulo") or plano["titulo"].replace("*", ""))
-            else:   # fechamento: último quadro congelado, escurecido, com a pergunta do corte
-                u = T - off - dur_main
-                fr = cached(("fim_duo",), lambda: duotone(frame_fim))
-                desenha_pane(cv, fr, PANE["normal"], dim=0.55 * clamp(u / 0.3))
-                # sem "parte 2 / no perfil" (Felipe, 04/11/2026): o fechamento é a pergunta do corte, grande no centro;
-                # texto/sub só aparecem se o plano pedir de propósito
-                fim = plano.get("fim", {})
-                texto, sub, perg = fim.get("texto") or "", fim.get("sub") or "", fim.get("pergunta") or ""
-                if texto:
-                    im, _ = cached(("p2", texto), lambda: rich(texto, fonte("anton", 270), W, entrelinha=0.9))
-                    a, s = slam(u - 0.35, 0.32)
-                    put(cv, im, W / 2, 700, a, s)
-                if sub:
-                    im, _ = cached(("np", sub), lambda: rich(sub, fonte("anton", 130), W, cor=VERMELHO, entrelinha=0.9))
-                    a, s = slam(u - 0.75, 0.32)
-                    put(cv, im, W / 2, 900, a, s)
-                if perg:
-                    grande = not (texto or sub)
-                    im, _ = cached(("perg", perg, grande), lambda: rich(perg, fonte("mont", 92 if grande else 65), 0.86 * W, sombra=True))
-                    if grande:
-                        a, s = slam(u - 0.3, 0.32)
-                        put(cv, im, W / 2, 0.47 * H, a, s)
+                        im, _ = cached(("gleg", blk[2]), lambda: rich(blk[2], fonte("anton", 112), 0.9 * W, sombra=True, entrelinha=1.0))
+                        a, sc = slam(T - blk[0], 0.2)
+                        put(cv, im, W / 2, 1255, a, sc)
+                    if T < 0.1:   # flash branco no primeiro quadro
+                        cv.alpha_composite(Image.new("RGBA", (W, H), (255, 255, 255, round(230 * (1 - T / 0.1)))))
+                    onda(cv, env, T)
+                elif T < off:   # rebobinar: as imagens voltam rápido até o começo da fala
+                    u = (T - gdur) / est_dur
+                    fr = rebob[min(len(rebob) - 1, int(u * len(rebob)))]
+                    desenha_pane(cv, fr, PANE["normal"], zoom=1.12 - 0.12 * u)
+                    lay = Image.new("RGBA", (W, 608), (0, 0, 0, 0))
+                    dl = ImageDraw.Draw(lay)
+                    for yy in range(int(rng.integers(0, 6)), 608, 6):
+                        dl.line((0, yy, W, yy), fill=(0, 0, 0, 90))
+                    faixa_y = int(rng.integers(0, 560))
+                    dl.rectangle((0, faixa_y, W, faixa_y + 26), fill=(255, 255, 255, 60))
+                    cv.alpha_composite(lay, dest=(0, 538))
+                    im, _ = cached(("rew",), lambda: rich("<< minutos antes", fonte("mono", 46), W, caixa_alta=True))
+                    put(cv, im, 40, 538 + 50, 1 if int(T * 8) % 2 == 0 else 0.55, 1, "lm")
+                    onda(cv, env, T, 0.5)
+                elif T < off + dur_main:
+                    t = T - off
+                    buf = dec.stdout.read(fbytes)
+                    if len(buf) == fbytes:
+                        ultimo = Image.frombytes("RGB", (1080, 608), buf)
                     else:
-                        put(cv, im, W / 2, 1255, clamp((u - 1.2) / 0.3))
-            if mostra_titulo:
-                put(cv, arroba, W / 2, 0.055 * H)
-                pt = ease_out(clamp(T / 0.45))
-                tl = titulo
-                if pt < 1:
-                    tl = titulo.crop((0, round(titulo.height * (1 - pt)), titulo.width, titulo.height))
-                tx = (W - titulo.width) / 2
-                ty = 0.105 * H + (1 - pt) * 43
-                q = ease_io(clamp((T - 0.25) / 0.55))
-                dr = ImageDraw.Draw(cv)
-                for (x0, y0, x1, y1) in barras:
-                    if q > 0:
-                        dr.rectangle((tx + x0, ty + y0, tx + x0 + (x1 - x0) * q, ty + y1), fill=VERMELHO + (255,))
-                put(cv, tl, tx, ty + titulo.height - tl.height, 1, 1, "lt")
-            # transições: faixa vermelha em cada início de cena e no fechamento
-            for tc in [off + c["de"] for c in cenas] + [off + dur_main]:
-                faixa(cv, (T - (tc - 0.16)) / 0.32)
-            enc.stdin.write(cv.convert("RGB").tobytes())
-            if n % 150 == 0:
-                print("quadro {}/{}".format(n, nframes), flush=True)
-        enc.stdin.close()
-        enc.wait()
-        dec.stdout.close()
-        dec.wait()
-        if gdec:
-            gdec.stdout.close()
-            gdec.wait()
-    if enc.returncode:
-        raise SystemExit("ffmpeg falhou ao gravar " + str(saida))
+                        curtos += 1
+                    ativa = next((c for c in cenas if c["de"] <= t < c["ate"]), None)
+                    est = estado_pane(cenas, t)
+                    dim = 0.62 * clamp((t - ativa["de"]) / 0.4) if ativa and ativa["tipo"] == "contador" else 0
+                    if ativa and ativa["tipo"] == "contador" and t > ativa["ate"] - 0.4:
+                        dim = 0.62 * clamp((ativa["ate"] - t) / 0.4)
+                    duo = bool(ativa and ativa["tipo"] == "citacao")
+                    fr = ultimo
+                    if duo:
+                        fr = cached(("cit_fr", ativa["de"]), lambda: quadro_em(video, ativa.get("quadro", ativa["de"])))
+                    if fr is not None:
+                        desenha_pane(cv, fr, est, zoom_em(zooms, t), dim, duo)
+                    if ativa:
+                        CENAS[ativa["tipo"]](cv, ativa, t - ativa["de"])
+                    # legenda
+                    if not (ativa and ativa["tipo"] in SEM_LEGENDA):
+                        blk = next((b for b in legendas if b[0] <= t < b[1]), None)
+                        if blk:
+                            y, tam = lugar_legenda(ativa)
+                            im, _ = cached(("leg", blk[2], tam), lambda: rich(blk[2], fonte("mont", tam), 0.9 * W, sombra=True, entrelinha=1.06))
+                            u = t - blk[0]
+                            put(cv, im, W / 2, y, clamp(0.3 + u / 0.16 * 0.7), 0.88 + 0.12 * ease_back(clamp(u / 0.16)))
+                    # nome do convidado, no canto de baixo do vídeo
+                    if nome is not None and est[3] > 0.5:
+                        u = t - plano.get("nome_em", 3.0)
+                        if 0 <= u < 3.75:
+                            px, py, pw = est[0], est[1], est[2]
+                            im = nome if u >= 0.45 else nome.crop((0, 0, max(1, round(nome.width * ease_out(u / 0.45))), nome.height))
+                            put(cv, im, px + 24, py + pw * 9 / 16 - 24, clamp((3.75 - u) / 0.3) * est[3], 1, "lb")
+                    # onda de áudio e barra de progresso (somem quando o gráfico ou a comparação ocupam a parte de baixo)
+                    onda(cv, env, T)
+                    barra_baixo(cv, t, dur_main, plano.get("rotulo") or plano["titulo"].replace("*", ""))
+                else:   # fechamento: último quadro congelado, escurecido, com a pergunta do corte
+                    u = T - off - dur_main
+                    fr = cached(("fim_duo",), lambda: duotone(frame_fim))
+                    desenha_pane(cv, fr, PANE["normal"], dim=0.55 * clamp(u / 0.3))
+                    # sem "parte 2 / no perfil" (Felipe, 04/11/2026): o fechamento é a pergunta do corte, grande no centro;
+                    # texto/sub só aparecem se o plano pedir de propósito
+                    fim = plano.get("fim", {})
+                    texto, sub, perg = fim.get("texto") or "", fim.get("sub") or "", fim.get("pergunta") or ""
+                    if texto:
+                        im, _ = cached(("p2", texto), lambda: rich(texto, fonte("anton", 270), W, entrelinha=0.9))
+                        a, s = slam(u - 0.35, 0.32)
+                        put(cv, im, W / 2, 700, a, s)
+                    if sub:
+                        im, _ = cached(("np", sub), lambda: rich(sub, fonte("anton", 130), W, cor=VERMELHO, entrelinha=0.9))
+                        a, s = slam(u - 0.75, 0.32)
+                        put(cv, im, W / 2, 900, a, s)
+                    if perg:
+                        grande = not (texto or sub)
+                        im, _ = cached(("perg", perg, grande), lambda: rich(perg, fonte("mont", 92 if grande else 65), 0.86 * W, sombra=True))
+                        if grande:
+                            a, s = slam(u - 0.3, 0.32)
+                            put(cv, im, W / 2, 0.47 * H, a, s)
+                        else:
+                            put(cv, im, W / 2, 1255, clamp((u - 1.2) / 0.3))
+                if mostra_titulo:
+                    put(cv, arroba, W / 2, 0.055 * H)
+                    pt = ease_out(clamp(T / 0.45))
+                    tl = titulo
+                    if pt < 1:
+                        tl = titulo.crop((0, round(titulo.height * (1 - pt)), titulo.width, titulo.height))
+                    tx = (W - titulo.width) / 2
+                    ty = 0.105 * H + (1 - pt) * 43
+                    q = ease_io(clamp((T - 0.25) / 0.55))
+                    dr = ImageDraw.Draw(cv)
+                    for (x0, y0, x1, y1) in barras:
+                        if q > 0:
+                            dr.rectangle((tx + x0, ty + y0, tx + x0 + (x1 - x0) * q, ty + y1), fill=VERMELHO + (255,))
+                    put(cv, tl, tx, ty + titulo.height - tl.height, 1, 1, "lt")
+                # transições: faixa vermelha em cada início de cena e no fechamento
+                for tc in [off + c["de"] for c in cenas] + [off + dur_main]:
+                    faixa(cv, (T - (tc - 0.16)) / 0.32)
+                enc.stdin.write(cv.convert("RGB").tobytes())
+                if n % 150 == 0:
+                    print("quadro {}/{}".format(n, nframes), flush=True)
+            enc.stdin.close()
+            enc.wait()
+            dec.stdout.close()
+            dec.wait()
+            if gdec:
+                gdec.stdout.close()
+                gdec.wait()
+        except BaseException:   # erro no meio: nada de mp4 truncado no lugar do final nem ffmpeg sobrando
+            for pr in (enc, dec, gdec):
+                if pr:
+                    pr.kill()
+            parcial.unlink(missing_ok=True)
+            raise
+    if enc.returncode or curtos > FPS:   # mais de 1 s sem quadro do vídeo: a imagem ficaria parada e o render diria "ok"
+        parcial.unlink(missing_ok=True)
+        raise SystemExit("ffmpeg falhou ao gravar {}".format(saida) if enc.returncode else
+                         "o vídeo {} acabou antes da hora ({} quadros sem imagem): arquivo corrompido ou curto".format(video, curtos))
+    os.replace(parcial, saida)
     print("ok", saida)
 
 

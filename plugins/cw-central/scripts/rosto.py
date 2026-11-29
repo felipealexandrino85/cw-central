@@ -32,8 +32,12 @@ def dur_video(v):
 
 def quadro(video, t, pasta, n):
     arq = Path(pasta) / "q{}.png".format(n)
-    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", "{:.3f}".format(t), "-i", str(video), "-frames:v", "1",
-                    "-vf", "scale=540:-2", str(arq)], capture_output=True)
+    arq.unlink(missing_ok=True)   # o nome se repete entre planos: sem isso, ffmpeg que falha devolve o quadro de outro plano
+    try:
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", "{:.3f}".format(t), "-i", str(video), "-frames:v", "1",
+                        "-vf", "scale=540:-2", str(arq)], capture_output=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        return None
     return arq if arq.exists() else None
 
 

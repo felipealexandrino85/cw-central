@@ -119,9 +119,11 @@ def _nome_seguro(n):
 def _resultados(pasta_saida, prefixo, limite=8):
     """Arquivos de saída → [{nome, caminho (bucket), tipo, local}] (texto curto vai inteiro)."""
     out = []
-    for f in sorted(Path(pasta_saida).rglob("*"))[:40]:
-        if not f.is_file() or f.name.startswith(".") or len(out) >= limite:
-            continue
+    todos = [f for f in sorted(Path(pasta_saida).rglob("*")) if f.is_file() and not any(x.startswith(".") for x in f.relative_to(pasta_saida).parts)]
+    todos.sort(key=lambda f: not re.search(r"\.(mp4|mov)$", f.name, re.I))   # vídeo primeiro: 50 frames .png não empurram o .mp4 para fora
+    for f in todos:
+        if len(out) >= limite:
+            break
         item = {"nome": f.name, "local": str(f), "tipo": mimetypes.guess_type(f.name)[0] or ""}
         if f.suffix.lower() in (".md", ".txt", ".json", ".csv", ".srt") and f.stat().st_size <= 60_000:
             item["texto"] = f.read_text(encoding="utf-8", errors="replace")
@@ -483,8 +485,11 @@ def entregar(E, item):
     t = item["tarefa"]
     a = agentes(E).get(item["agente"]) or agentes(E, forcar=True).get(item["agente"]) or {}
     res = t.get("resultado") or {}
-    arquivos = [Path(x["local"]) for x in res.get("arquivos") or [] if x.get("local") and Path(x["local"]).is_file()]
+    itens = [x for x in res.get("arquivos") or [] if x.get("local") and Path(x["local"]).is_file()]
+    arquivos = [Path(x["local"]) for x in itens]
     try:
+        if not a:   # agente apagado ou desligado: não pode virar "entregue" sem ir a lugar nenhum
+            raise RuntimeError("o agente desta tarefa não existe mais ou está desligado")
         if a.get("entrega") == "publicacao":
             video = next((f for f in arquivos if re.search(r"\.(mp4|mov)$", f.name, re.I)), None)
             if not video:
@@ -502,8 +507,8 @@ def entregar(E, item):
                 raise RuntimeError("pasta de destino inválida")
             destino = E.DRIVE / "CW Cast - Cortes" / rel / "{} - {}".format(datetime.now(BRT).strftime("%Y-%m-%d"), _nome_seguro(res.get("titulo") or "trabalho {}".format(t["id"])))
             destino.mkdir(parents=True, exist_ok=True)
-            for f in arquivos:
-                shutil.copyfile(f, destino / f.name)
+            for x in itens:   # nome relativo achatado: capa_1/capa.png e capa_2/capa.png não viram um arquivo só
+                shutil.copyfile(x["local"], destino / ((x.get("nome") or Path(x["local"]).name).replace("\\", "/").replace("/", "__").lstrip(".") or Path(x["local"]).name))
             E.srv("tarefa", id=t["id"], estado="entregue", etapa="na pasta", entrega_info=str(destino.relative_to(E.DRIVE)))
         else:
             E.srv("tarefa", id=t["id"], estado="entregue", etapa="aprovado", entrega_info="aprovado na Oficina")

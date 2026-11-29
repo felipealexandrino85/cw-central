@@ -134,16 +134,22 @@ def executar(nome, args):
             raise RuntimeError("só baixo URLs https")
         nome_arq = re.sub(r"[^\w.\-]+", "_", args.get("nome") or url.split("?")[0].rstrip("/").split("/")[-1] or "resultado")[:120]
         destino = Path.cwd() / nome_arq
-        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "cw-studios"}), timeout=600) as r, open(destino, "wb") as f:
-            total = 0
-            while True:
-                bloco = r.read(4 << 20)
-                if not bloco:
-                    break
-                total += len(bloco)
-                if total > 2_000_000_000:
-                    raise RuntimeError("arquivo grande demais")
-                f.write(bloco)
+        parcial = destino.with_name(destino.name + ".parcial")   # download cortado não fica com o nome final
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "cw-studios"}), timeout=600) as r, open(parcial, "wb") as f:
+                total = 0
+                while True:
+                    bloco = r.read(4 << 20)
+                    if not bloco:
+                        break
+                    total += len(bloco)
+                    if total > 2_000_000_000:
+                        raise RuntimeError("arquivo grande demais")
+                    f.write(bloco)
+        except BaseException:
+            parcial.unlink(missing_ok=True)
+            raise
+        os.replace(parcial, destino)
         return {"arquivo": str(destino), "bytes": total}
     raise RuntimeError("ferramenta desconhecida: " + nome)
 

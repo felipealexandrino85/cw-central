@@ -195,7 +195,7 @@ def main():
         if sid:
             registro.marcar_etapa(sid, "transcricao", "transcrevendo o material de " + chave)
         for c in [x for x in copiados if x["grupo"] in ("videos", "audios")][:6]:
-            saida = trabalho / "transcricao" / Path(c["nome"]).with_suffix("").name
+            saida = trabalho / "transcricao" / c["nome"].replace("\\", "/").replace("/", "__")   # cam1/A001.mp4 e cam2/A001.mp4 (ou ep.mp4 e ep.wav) não dividem o mesmo .txt
             if Path(str(saida) + ".txt").exists():
                 transcricoes.append(str(saida) + ".txt")
                 continue

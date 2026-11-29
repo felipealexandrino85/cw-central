@@ -732,7 +732,10 @@ def cmd_vigia_premiere(a):
                     for n in nomes:
                         if n.lower().endswith(".prproj"):
                             c = os.path.join(raiz, n)
-                            mt = os.path.getmtime(c)
+                            try:
+                                mt = os.path.getmtime(c)
+                            except OSError:   # o Premiere salva trocando o arquivo: some por um instante
+                                continue
                             if c in projeto_mtime and mt > projeto_mtime[c]:
                                 st["projeto_salvo"] = agora()
                             projeto_mtime[c] = mt
@@ -1172,12 +1175,19 @@ def cmd_espelho(a):
             pass
 
 
+_PRAZO = [None]   # na abertura (hook de 15 s) a rede só é usada enquanto sobra tempo; depois vale a cópia local
+
+
+def _rede_ok(segundos):
+    return _PRAZO[0] is None or time.time() + segundos < _PRAZO[0]
+
+
 def regras_do_time():
     """Regras ativas da central (cópia local para quando estiver sem rede)."""
     cache = LOCAL / "regras.json"
     try:
         import central
-        if central.configurada():
+        if central.configurada() and _rede_ok(3):
             regras = central.rpc("cw_regras", timeout=3) or []
             LOCAL.mkdir(parents=True, exist_ok=True)
             cache.write_text(json.dumps(regras, ensure_ascii=False))
@@ -1195,7 +1205,7 @@ def dicionario_do_time():
     cache = LOCAL / "glossario.json"
     try:
         import central
-        if central.configurada():
+        if central.configurada() and _rede_ok(3):
             itens = central.rpc("cw_glossario", timeout=3) or []
             LOCAL.mkdir(parents=True, exist_ok=True)
             cache.write_text(json.dumps(itens, ensure_ascii=False))
@@ -1218,7 +1228,7 @@ def licoes_aprendidas():
     cache = LOCAL / "licoes.json"
     try:
         import central
-        if central.configurada():
+        if central.configurada() and _rede_ok(3):
             licoes = central.rpc("cw_conhecimento_ativo", timeout=3) or []
             LOCAL.mkdir(parents=True, exist_ok=True)
             cache.write_text(json.dumps(licoes, ensure_ascii=False))
@@ -1236,7 +1246,7 @@ def roteamento():
     cache = LOCAL / "roteamento.json"
     try:
         import central
-        if central.configurada():
+        if central.configurada() and _rede_ok(3):
             r = central.rpc("cw_roteamento", timeout=3) or {}
             LOCAL.mkdir(parents=True, exist_ok=True)
             cache.write_text(json.dumps(r, ensure_ascii=False))
@@ -1276,6 +1286,7 @@ def cmd_abertura(_a):
     except ValueError:
         dados = {}
     sid = dados.get("session_id") or ""
+    _PRAZO[0] = time.time() + 12   # o Claude Code corta o hook em 15 s e o contexto inteiro some
     if os.environ.get("CW_ESTEIRA"):   # Titeu (esteira): abertura enxuta, só as regras e as lições do time (economia de contexto)
         partes = []
         regras = regras_do_time()[:40]
@@ -1302,10 +1313,12 @@ def cmd_abertura(_a):
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True)
     contexto = []
-    try:   # kit do time: instala/atualiza os agentes e skills oficiais (cw-kit-*)
+    try:   # kit do time: instala/atualiza os agentes e skills oficiais (cw-kit-*) em segundo plano (anexos grandes passavam dos 15 s)
         import kit
-        instalados = kit.sincronizar()
-        bib = kit.sincronizar_biblioteca()
+        subprocess.Popen([sys.executable, str(Path(kit.__file__).resolve()), "sincronizar"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        lidos = lambda m: sorted(json.loads(m.read_text())) if m.exists() else []
+        instalados, bib = lidos(kit.MANIFESTO), lidos(kit.MANIFESTO_BIB)
         if bib:
             contexto.append("Itens da biblioteca da central que este editor escolheu (já instalados): " + ", ".join(n.split(":", 1)[1] for n in bib))
         if instalados:
@@ -1315,7 +1328,7 @@ def cmd_abertura(_a):
         pass
     try:   # ferramentas e biblioteca do time: o Claude recomenda quando o pedido combinar
         import kit
-        cat = kit.texto_catalogo(kit.catalogo())
+        cat = kit.texto_catalogo(kit.catalogo() if _rede_ok(12) else kit.catalogo(max_idade=float("inf")))
         if cat:
             contexto.append(cat)
     except Exception:

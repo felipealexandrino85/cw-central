@@ -87,7 +87,7 @@ def pelo_dicionario(palavras, gloss):
                     palavras[i:i + n] = [certo] + [""] * (n - 1)
                 if pont:
                     palavras[i + min(len(partes), n) - 1] += pont.group(0)
-                mudou.append({"i": i, "de": antes, "para": palavras[i], "por_que": "dicionário"})
+                mudou.append({"i": i, "n": n, "de": antes, "para": palavras[i], "por_que": "dicionário"})
                 i += n
             else:
                 i += 1
@@ -166,9 +166,9 @@ def revisar_final(arq, contexto="", referencia="", modelo="anthropic/claude-sonn
     palavras = [str(w.get("w") or "") for w in lista]
     gloss = glossario()
     copia = list(palavras)
-    mudou = [m for m in pelo_dicionario(copia, gloss) if "" not in copia[m["i"]:m["i"] + 3]]   # só o que não apaga palavra
-    for m in mudou:
-        palavras[m["i"]] = copia[m["i"]]
+    mudou = [m for m in pelo_dicionario(copia, gloss) if "" not in copia[m["i"]:m["i"] + m["n"]]]   # só o que não apaga palavra
+    for m in mudou:   # "anota aí" → "Anota" "AI": as duas palavras, não só a primeira
+        palavras[m["i"]:m["i"] + m["n"]] = copia[m["i"]:m["i"] + m["n"]]
     dic = "; ".join(g["certo"] + (" (não " + ", ".join(g["errados"][:3]) + ")" if g.get("errados") else "") for g in gloss)[:3000]
     texto = " ".join("[{}]{}".format(i, p) for i, p in enumerate(palavras) if p)
     try:

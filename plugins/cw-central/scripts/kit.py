@@ -228,7 +228,9 @@ def sincronizar(silencioso=True):
         antes = {}
     agora = {}
     for item in kit:
-        nome = PREFIXO + item["nome"]
+        nome = PREFIXO + re.sub(r"[^A-Za-z0-9._-]+", "-", str(item.get("nome") or "")).strip("-.")   # nome vira pasta: nunca sai de skills/
+        if nome == PREFIXO:
+            continue
         chave = item["tipo"] + ":" + nome
         agora[chave] = item.get("versao", 0)
         if antes.get(chave) == agora[chave] and ((CLAUDE / "agents" / (nome + ".md")).exists() or (CLAUDE / "skills" / nome).exists()):

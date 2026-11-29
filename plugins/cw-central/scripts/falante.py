@@ -878,6 +878,8 @@ def _dividir_na_troca(frases, a, mapa, palavras):
     import numpy as np
     pe = mapa["pessoas"]
     com = [p["id"] for p in pe if p.get("voz")]
+    if len(com) < 2:   # uma voz só no mapa: não há troca de pessoa para achar
+        return [list(f) for f in frases]
     V = np.array([pe[k]["voz"] for k in com])
     out = []
     for x, y in frases:

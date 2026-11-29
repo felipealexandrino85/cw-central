@@ -146,15 +146,21 @@ def cmd_enviar(a):
     imagem = previa(origem, dur)
     if a.programa in ("nanquim", "glautin") and not destino_pasta.is_dir():   # pasta nova no drive compartilhado só com o OK da gestão
         sys.exit("a pasta \"{}\" ainda não existe no Drive (CW Cast - Cortes). Crie a pasta e aprove o corte de novo.".format(sub))
+    agendado = agendamento(a.agendar)   # horário errado para antes de copiar: não deixa vídeo sem item na fila
     destino_pasta.mkdir(exist_ok=True)
     shutil.copy2(origem, destino_pasta / nome)
     redes = [r.strip() for r in (a.redes or "instagram,tiktok,youtube").split(",") if r.strip()]
-    pid = central.rpc("cw_pub_enviar", timeout=30, p_dados={
-        "titulo": a.titulo, "legenda": a.legenda or "", "titulo_youtube": a.titulo_youtube or a.titulo[:100],
-        "episodio": a.episodio, "jira": a.jira, "destino": a.destino, "redes": redes, "arquivo": nome, "programa": a.programa,
-        "pasta": str(Path(central.config().get("pasta_publicacao") or PASTA_PADRAO) / sub),
-        "tamanho": origem.stat().st_size, "duracao_s": round(dur, 1) if dur else None, "previa": imagem,
-        "agendado_para": agendamento(a.agendar)})
+    try:
+        pid = central.rpc("cw_pub_enviar", timeout=30, p_dados={
+            "titulo": a.titulo, "legenda": a.legenda or "", "titulo_youtube": a.titulo_youtube or a.titulo[:100],
+            "episodio": a.episodio, "jira": a.jira, "destino": a.destino, "redes": redes, "arquivo": nome, "programa": a.programa,
+            "pasta": str(Path(central.config().get("pasta_publicacao") or PASTA_PADRAO) / sub),
+            "tamanho": origem.stat().st_size, "duracao_s": round(dur, 1) if dur else None, "previa": imagem,
+            "agendado_para": agendado})
+    except central.ErroCentral as e:
+        if not str(e).startswith(("sem conexão", "a central respondeu algo")):   # a central recusou: o item não existe, tira a cópia; sem resposta clara pode ter entrado: deixa
+            (destino_pasta / nome).unlink(missing_ok=True)
+        raise
     print("Enviado para aprovação: P-{:04d} \"{}\" ({}). Arquivo no Drive: {}/{}".format(
         pid, a.titulo, ", ".join(redes), sub, nome))
     for av in avisos:

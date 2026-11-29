@@ -26,7 +26,7 @@ def _fps(video):
     try:
         a, b = r.stdout.strip().strip(",").split("/")
         return float(a) / float(b)
-    except ValueError:
+    except (ValueError, ZeroDivisionError):   # "0/0" em alguns arquivos
         return 30.0
 
 

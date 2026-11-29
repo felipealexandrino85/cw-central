@@ -797,8 +797,11 @@ def cmd_rodar(_a):
         if r.get("pedido") and atual is None:
             atual = Execucao(r["pedido"], nome)
         if SERVIDOR:
-            conta_claude_no_servidor()
-            skills_da_oficina()
+            for tarefa in (conta_claude_no_servidor, skills_da_oficina):
+                try:   # erro aqui (central fora, claude não achado) não pode derrubar a estação
+                    tarefa()
+                except Exception as e:
+                    print("estação: {} falhou: {}".format(tarefa.__name__, e), file=sys.stderr, flush=True)
         time.sleep(2 if atual else pausa)
 
 
