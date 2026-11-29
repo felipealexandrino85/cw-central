@@ -17,15 +17,19 @@ _PEDACO = 600   # a Groq aceita até ~25 MB por pedido: 10 min em mp3 de 32 kbps
 
 
 def _whisper_de_verdade():
-    import importlib.machinery
-    import importlib.util
-    caminhos = [p for p in sys.path if os.path.abspath(p or os.getcwd()) != _SHIM]
-    spec = importlib.machinery.PathFinder.find_spec("faster_whisper", caminhos)
-    if spec is None:
+    """O faster-whisper instalado. Importa com este pacote fora do caminho: o de verdade faz "from faster_whisper.audio import ...",
+    que achava este aqui (sem .audio) e quebrava justo quando a Groq falhava."""
+    import importlib
+    este, antes = sys.modules.pop("faster_whisper", None), sys.path[:]
+    sys.path[:] = [p for p in sys.path if os.path.abspath(p or os.getcwd()) != _SHIM]
+    try:
+        return importlib.import_module("faster_whisper")
+    except ImportError:
         raise ImportError("faster-whisper não está instalado")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    finally:
+        sys.path[:] = antes
+        if este is not None:   # quem importou este pacote continua com ele; o de verdade fica guardado no modelo local
+            sys.modules["faster_whisper"] = este
 
 
 def _para_wav(audio, destino):
@@ -41,23 +45,43 @@ def _para_wav(audio, destino):
         w.writeframes((x * 32767).astype("<i2").tobytes())
 
 
-def _groq(audio, language):
+def _trecho(clip):
+    """clip_timestamps do faster-whisper ([ini, fim, ...] ou "ini,fim"): devolve (ini, fim ou None) para cortar o áudio."""
+    if isinstance(clip, str):
+        clip = [float(x) for x in clip.split(",") if x.strip()]
+    if not clip:
+        return 0.0, None
+    clip = [float(x) for x in clip]
+    return clip[0], (clip[-1] if len(clip) > 1 else None)
+
+
+def _groq(audio, language, clip=None):
     pasta = os.environ.get("CW_SCRIPTS") or ""
     if pasta and pasta not in sys.path:
         sys.path.insert(0, pasta)
     import ferramentas_mcp
+    import shutil
     tmp = tempfile.mkdtemp(prefix="groq-")
+    try:
+        return _groq_em(audio, language, clip, tmp)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _groq_em(audio, language, clip, tmp):
     wav = os.path.join(tmp, "a.wav")
     _para_wav(audio, wav)
     with wave.open(wav) as w:
         dur = w.getnframes() / float(w.getframerate())
+    c0, c1 = _trecho(clip)   # só o trecho pedido (ex.: o confere_reel tira a vinheta do fim); o tempo continua o do áudio inteiro
+    fim = min(dur, c1) if c1 else dur
     segs = []
-    for k in range(int(dur // _PEDACO) + 1):
-        ini = k * _PEDACO
-        if ini >= dur:
+    for k in range(int(max(0.0, fim - c0) // _PEDACO) + 1):
+        ini = c0 + k * _PEDACO
+        if ini >= fim:
             break
         mp3 = os.path.join(tmp, "p{}.mp3".format(k))
-        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", str(ini), "-t", str(_PEDACO), "-i", wav, "-ac", "1", "-ar", "16000",
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", str(ini), "-t", str(min(_PEDACO, fim - ini)), "-i", wav, "-ac", "1", "-ar", "16000",
                         "-b:a", "32k", mp3], check=True)
         r = None
         for tentativa in range(5):
@@ -89,7 +113,7 @@ class WhisperModel:
 
     def transcribe(self, audio, language=None, word_timestamps=False, **k):
         try:
-            segs, info = _groq(audio, language)
+            segs, info = _groq(audio, language, k.get("clip_timestamps"))
             return iter(segs), info
         except Exception as e:
             print("transcrição na Groq falhou ({}); usando o Whisper do servidor".format(e), file=sys.stderr)

@@ -4883,9 +4883,36 @@ PARA SER RÁPIDO (vale por cima da receita):
 - Rascunho primeiro: enquanto ajusta (plano, montagem, conferência e correções), monte na resolução menor (ex.: --res 1080x1920).
   Só quando a conferência aprovar, renderize UMA vez na qualidade final da receita (ex.: 2160x3840) e entregue esse arquivo.
   Nunca monte em 4K mais de uma vez.
-
-Responda APENAS com JSON: {{"aprovado": true|false, "motivo": "uma linha", "legenda_post": "legenda curta para o post",
-"final": "caminho do vídeo final", "previa": "caminho de uma prévia leve (pode ser o próprio final)"}}"""
+"""
+RESPOSTA_REEL = """
+Responda APENAS com JSON: {"aprovado": true|false, "motivo": "uma linha", "legenda_post": "legenda curta para o post",
+"final": "caminho do vídeo final", "previa": "caminho de uma prévia leve (pode ser o próprio final)"}"""
+RESPOSTA_MONTAGEM = """
+Responda APENAS com JSON: {"montagem": "caminho do vídeo montado (só a fala, sem legenda, pílulas, cartões, SFX nem vinheta)",
+"palavras": "caminho das palavras da montagem com tempo, se a receita gerar", "motivo": "uma linha"}
+Se esta receita NÃO separa a montagem do resto (um script só faz tudo), não faça nada e responda {"montagem": null, "motivo": "por quê"}."""
+RESPOSTA_PLANO = """
+Responda APENAS com JSON: {"plano": "caminho do plano do reel que você mudou", "motivo": "uma linha: o que mudou"}"""
+ETAPA_MONTAGEM = """ETAPA 1 DE 2 (só esta agora): transcrição, revisão das legendas, LIMPEZA DE TAKES e MONTAGEM, até o vídeo montado só com a
+fala da pessoa da câmera. NÃO faça o plano visual (legenda na tela, pílulas, cartões, tela do sistema, CTA, vinheta) nem o render final:
+isso é a etapa 2, depois que a montagem for conferida.
+"""
+CORRIGE_MONTAGEM = """ETAPA 1 DE 2, CORREÇÃO: a conferência MEDIU estes defeitos na montagem {montagem} (tempo em segundos da montagem):
+{defeitos}
+Corrija na limpeza de takes e nas emendas, partindo do que já existe na pasta; não mude o que está certo e não faça a etapa 2.
+"""
+ETAPA_RESTO = """ETAPA 2 DE 2: a montagem já foi feita e CONFERIDA: {montagem} (palavras com tempo: {palavras}). NÃO refaça transcrição,
+limpeza nem montagem: parta dela e faça o resto da receita (plano visual, render, conferência).{pendente}
+"""
+AJUSTE_REEL_PLANO = """AJUSTE PEDIDO PELO EDITOR (o reel já foi feito e aprovado em todo o resto). Mude SÓ estes itens, no trecho dito:
+{itens}
+{prints}
+Mexa só no PLANO do reel ({plano}) e nos arquivos que ele usa; NÃO renderize agora (o render é o passo seguinte). O que não está na lista
+fica IGUAL: o código desfaz mudança fora das áreas e dos momentos pedidos.
+"""
+RENDER_REEL = """RENDER DO AJUSTE: o plano {plano} já está com o ajuste pedido e conferido. Renderize o reel a partir dele EXATAMENTE como está
+(rascunho primeiro; final na qualidade da receita UMA vez). Não mude o plano, a montagem nem as legendas.
+"""
 
 
 def subir_previa(arq, corte):
@@ -5111,12 +5138,101 @@ def nao_saiu(c, motivo, estado="reprovado"):
         erro=(("Tentei {} vezes sozinho. ".format(n) if n > 1 else "") + motivo)[:500])
 
 
+REEL_AREAS = {   # área do ajuste -> chaves do plano do reel (cenas-reel.json do Reels-CW-01) que ela pode mudar
+    "legenda": {"legenda"}, "fonte": {"legenda"}, "enfase": {"legenda", "camadas"}, "motion": {"camadas", "cenas"},
+    "broll": {"cenas"}, "gancho": {"camadas", "cenas", "legenda"}, "enquadramento": {"zooms", "punch", "dinamica"},
+    "audio": {"sfx", "vinheta"}, "trilha": {"sfx"},
+}
+
+
+def _no_tempo(x):
+    try:
+        return float(x.get("t0") or 0)
+    except (TypeError, ValueError, AttributeError):
+        return 0.0
+
+
+class TravaReel:
+    """Ajuste do reel: fotografa o plano antes e desfaz o que mudar fora das áreas e dos momentos pedidos (como a Trava dos cortes)."""
+    def __init__(self, plano, itens):
+        self.plano, self.itens, self.areas = Path(plano), itens, areas_do_ajuste(itens)
+        self.livres = set().union(*[REEL_AREAS[a] for a in self.areas])
+        self.texto_antes = self.plano.read_text(encoding="utf-8")
+        self.antes = json.loads(self.texto_antes)
+        leg = self.antes.get("legenda") if isinstance(self.antes.get("legenda"), dict) else {}
+        arq = leg.get("palavras") if isinstance(leg.get("palavras"), str) else None
+        self.pal = (Path(arq) if os.path.isabs(arq) else self.plano.parent / arq) if arq else None
+        self.pal_antes = self.pal.read_text(encoding="utf-8") if self.pal and self.pal.is_file() else None
+        sem_tempo = any(i["t0"] is None for i in itens)
+        self.janelas = None if sem_tempo else [(i["t0"] - 1.5, (i["t1"] if i["t1"] is not None else i["t0"]) + 1.5) for i in itens]
+
+    @staticmethod
+    def serve(areas):
+        return bool(areas) and set(areas) <= set(REEL_AREAS)
+
+    def aplicar(self):
+        try:
+            depois = json.loads(self.plano.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self.plano.write_text(self.texto_antes, encoding="utf-8")
+            return ["plano ilegível (voltou o de antes)"]
+        desfeito = []
+        for k in set(self.antes) | set(depois):
+            if self.antes.get(k) == depois.get(k):
+                continue
+            if k in self.livres:
+                if k in ("camadas", "cenas") and self.janelas and isinstance(self.antes.get(k), list) and isinstance(depois.get(k), list):
+                    dentro = lambda x: isinstance(x, dict) and any(a <= _no_tempo(x) <= b or a <= float(x.get("t1") or 0) <= b
+                                                                  for a, b in self.janelas)
+                    novo = sorted([x for x in depois[k] if dentro(x)] + [x for x in self.antes[k] if not dentro(x)], key=_no_tempo)
+                    if novo != depois[k]:
+                        depois[k] = novo
+                        desfeito.append(k + " fora do momento pedido")
+                continue
+            if k in self.antes:
+                depois[k] = self.antes[k]
+            else:
+                depois.pop(k, None)
+            desfeito.append(k)
+        if desfeito:
+            self.plano.write_text(json.dumps(depois, ensure_ascii=False, indent=1), encoding="utf-8")
+        if "legenda" not in self.livres and self.pal_antes is not None and self.pal.read_text(encoding="utf-8") != self.pal_antes:
+            self.pal.write_text(self.pal_antes, encoding="utf-8")
+            desfeito.append("palavras da legenda")
+        return desfeito
+
+
+def baixar_liberacoes():
+    """Alarmes falsos liberados na Central (botão "não é defeito"): o confere_reel lê de CW_LIBERACOES e não cobra de novo."""
+    arq = BASE / ".qc" / "liberacoes.json"
+    try:
+        libs = srv("qc_liberacoes") or []
+        arq.parent.mkdir(parents=True, exist_ok=True)
+        gravar_atomico(arq, json.dumps(libs, ensure_ascii=False))
+    except Exception as e:   # central sem a ação (SQL não aplicado) ou fora: vale a cópia que já existe
+        log("liberações da conferência não vieram:", e)
+    os.environ["CW_LIBERACOES"] = str(arq)
+
+
+def versao_plugin():
+    try:
+        return json.loads((AQUI.parent / ".claude-plugin" / "plugin.json").read_text()).get("version")
+    except (OSError, ValueError):
+        return None
+
+
 def produzir_reel(item, pasta, passo):
+    """FabI.Ano em etapas com portões: 1) limpeza e montagem, conferida pelo ouvido; 2) plano visual e render; conferência
+    medida no final com uma correção. Ajuste só de plano (legenda, pílulas, cartões, áudio): muda o plano com trava e renderiza
+    à parte. Receita que não separa as etapas, ou ajuste no corte: uma chamada só, como antes."""
+    inicio = time.time()
     c, lote, ep, estilo = item["corte"], item["lote"], item["episodio"], item.get("estilo")
     cid = "r{}".format(ep["id"])
     higgs = higgs_do_lote(lote)
     prints = baixar_prints(c, pasta) if c.get("ajuste") else []
     base = BASE / str(ep["id"])
+    baixar_liberacoes()
+    import qc_reel
     # reel: a receita inteira vale (EPISÓDIO = análise do bruto + CORTE = o vídeo), com a pasta da skill do estilo
     skill_est = HOME / ".claude" / "skills" / ("cw-estilo-" + (estilo or {}).get("slug", ""))
     if skill_est.is_dir() and (estilo or {}).get("overrides"):   # versão do estilo com arquivos trocados: cópia própria da skill
@@ -5131,16 +5247,85 @@ def produzir_reel(item, pasta, passo):
     rec = ((estilo or {}).get("receita") or "").strip()
     if rec and skill_est.is_dir():
         rec = "A pasta desta skill (\"a pasta desta skill\" na receita) é {}. Use {} como TRAB.\n\n{}".format(skill_est, pasta, rec)
-    texto = claude(PRODUCAO_REEL.format(cid=cid, titulo=c["titulo"], bruto=base / "bruto", material=base / "material.txt",
-                                        transc=base / "transcricao.json", transc_txt=base / "transcricao.txt",
-                                        ajuste=("AJUSTE PEDIDO PELO EDITOR (o reel já foi feito e aprovado em todo o resto; parta do que existe na pasta de "
-                                                "trabalho e mude SÓ estes itens, no trecho dito; o que não está na lista fica IGUAL):\n"
-                                                + texto_itens(itens_ajuste(c["ajuste"])) + "\n" + texto_prints(prints)) if c.get("ajuste") else "",
-                                        higgs="Higgsfield liberado: até {} geração(ões) (ferramenta cw-studios › gerar).".format(higgs) if higgs else "Higgsfield: não use.",
-                                        pasta=pasta, biblioteca=BIBLIOTECA_CW, legendas=AQUI / "legendas.py",
-                                        receita=rec or "Reel vertical 1080x1920 no padrão Reels-CW-01 da Cardápio Web."),
-                   pasta, "sonnet", ao_passo=passo, limite=5400, extra_dirs=[base / "bruto", BIBLIOTECA_CW] + ([skill_est] if skill_est.is_dir() else []), higgs=higgs, higgs_lote=lote["id"])
-    r = json_final(texto)
+    dirs = [base / "bruto", BIBLIOTECA_CW] + ([skill_est] if skill_est.is_dir() else [])
+    comum = dict(cid=cid, titulo=c["titulo"], bruto=base / "bruto", material=base / "material.txt", transc=base / "transcricao.json",
+                 transc_txt=base / "transcricao.txt", pasta=pasta, biblioteca=BIBLIOTECA_CW, legendas=AQUI / "legendas.py",
+                 higgs="Higgsfield liberado: até {} geração(ões) (ferramenta cw-studios › gerar).".format(higgs) if higgs else "Higgsfield: não use.",
+                 receita=rec or "Reel vertical 1080x1920 no padrão Reels-CW-01 da Cardápio Web.")
+
+    def chamar(instrucao, resposta=RESPOSTA_REEL, limite=5400):
+        return json_final(claude(PRODUCAO_REEL.format(ajuste=instrucao, **comum) + resposta, pasta, "sonnet", ao_passo=passo,
+                                 limite=limite, extra_dirs=dirs, higgs=higgs, higgs_lote=lote["id"]))
+
+    def lista(xs, n=12):
+        return "\n".join("- " + x for x in xs[:n]) or "- nenhum"
+
+    ajuste = c.get("ajuste")
+    itens = itens_ajuste(ajuste) if ajuste else []
+    areas = areas_do_ajuste(itens) if ajuste else set()
+    plano = qc_reel.mais_novo(pasta, "cenas-reel*.json")
+    etapas_arq = pasta / "etapas.json"
+    try:
+        etapas = json.loads(etapas_arq.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        etapas = {}
+    modo, desfeito, r = "inteiro", [], None
+    if ajuste and plano and TravaReel.serve(areas):   # ajuste só de plano: muda com trava, renderiza à parte
+        modo = "ajuste com trava"
+        trava = TravaReel(plano, itens)
+        passo("Ajuste do plano: " + ", ".join(sorted(areas)))
+        chamar(AJUSTE_REEL_PLANO.format(itens=texto_itens(itens), prints=texto_prints(prints), plano=plano), RESPOSTA_PLANO, limite=2100)
+        desfeito = trava.aplicar()
+        if desfeito:
+            log("ajuste do reel", cid, "desfeito fora do pedido:", ", ".join(desfeito))
+        fixo = plano.read_text(encoding="utf-8")
+        passo("Render do ajuste")
+        r = chamar(RENDER_REEL.format(plano=plano), limite=2700)
+        if plano.read_text(encoding="utf-8") != fixo:   # o render não pode mudar o plano: volta e avisa
+            plano.write_text(fixo, encoding="utf-8")
+            r["aprovado"], r["motivo"] = False, "o render mexeu no plano (voltei o plano; confira o vídeo). " + (r.get("motivo") or "")
+    elif not ajuste:   # reel novo (ou refeito do zero): montagem conferida antes do plano visual
+        a = None if c.get("previa_anterior") else etapas.get("montagem")
+        mont = Path(a["arquivo"]) if a and Path(a["arquivo"]).is_file() and Path(a["arquivo"]).stat().st_size == a.get("tam") else None
+        if mont is None:
+            passo("Etapa 1: limpeza de takes e montagem")
+            try:
+                ra = chamar(ETAPA_MONTAGEM, RESPOSTA_MONTAGEM, limite=3000)
+            except RuntimeError as e:   # sem JSON: segue numa chamada só
+                log("etapa 1 do reel", cid, "sem resposta, seguindo inteiro:", e)
+                ra = {}
+            mont = Path(ra["montagem"]) if ra.get("montagem") else None
+            mont = (mont if mont.is_absolute() else pasta / mont) if mont else None
+            if mont and mont.is_file():
+                passo("Conferindo a montagem")
+                qa = conferir_montagem_reel(mont, pasta, base / "bruto")
+                if qa["graves"]:
+                    log("montagem do reel", cid, "com defeito, corrigindo:", "; ".join(qa["graves"])[:400])
+                    passo("Montagem com defeito: corrigindo")
+                    try:
+                        rc = chamar(CORRIGE_MONTAGEM.format(montagem=mont, defeitos=lista(qa["graves"])), RESPOSTA_MONTAGEM, limite=2100)
+                        novo = Path(rc.get("montagem") or mont)
+                        novo = novo if novo.is_absolute() else pasta / novo
+                        mont = novo if novo.is_file() else mont
+                    except RuntimeError as e:
+                        log("correção da montagem do reel", cid, "sem resposta:", e)
+                    qa = conferir_montagem_reel(mont, pasta, base / "bruto")
+                etapas["montagem"] = {"arquivo": str(mont), "tam": mont.stat().st_size, "palavras": ra.get("palavras"), "graves": qa["graves"]}
+                gravar_atomico(etapas_arq, json.dumps(etapas, ensure_ascii=False, indent=1))
+            else:
+                if ra.get("montagem") is None and ra:
+                    log("receita do reel", cid, "não separa a montagem:", (ra.get("motivo") or "")[:200])
+                mont = None
+        if mont is not None:
+            modo = "em etapas"
+            pend = etapas["montagem"].get("graves") or []
+            passo("Etapa 2: plano visual e render")
+            r = chamar(ETAPA_RESTO.format(montagem=mont, palavras=etapas["montagem"].get("palavras") or "veja na pasta",
+                                          pendente=("\nA conferência ainda vê na montagem (corrija se for real): \n" + lista(pend)) if pend else ""), limite=4800)
+    if r is None:   # uma chamada só (ajuste no corte, pedido sem área, ou receita que não separa as etapas)
+        r = chamar(("AJUSTE PEDIDO PELO EDITOR (o reel já foi feito e aprovado em todo o resto; parta do que existe na pasta de "
+                    "trabalho e mude SÓ estes itens, no trecho dito; o que não está na lista fica IGUAL):\n"
+                    + texto_itens(itens) + "\n" + texto_prints(prints)) if ajuste else "")
     final = Path(r.get("final") or "")
     if final and not final.is_absolute():
         final = pasta / final
@@ -5150,14 +5335,91 @@ def produzir_reel(item, pasta, passo):
     previa = Path(r.get("previa") or final)
     if not previa.is_absolute():
         previa = pasta / previa
-    if c.get("ajuste"):
+    qc = conferir_reel(final, pasta, base / "bruto", passo)
+    corrigiu = bool(qc["graves"])
+    if qc["graves"]:   # defeito medido no vídeo: o FabI.Ano corrige uma vez, na mesma pasta, e a conferência mede de novo
+        log("reel", cid, "com defeito na conferência, corrigindo:", "; ".join(qc["graves"])[:400])
+        passo("Conferência achou defeito: corrigindo")
+        r2 = json_final(claude(CORRIGE_REEL.format(cid=cid, final=final, defeitos=lista(qc["graves"]), avisos=lista(qc["avisos"], 8),
+                                                   receita=rec or "Reels-CW-01"),
+                               pasta, "sonnet", ao_passo=passo, limite=2700, extra_dirs=dirs, higgs=higgs, higgs_lote=lote["id"]))
+        novo = Path(r2.get("final") or final)
+        novo = novo if novo.is_absolute() else pasta / novo
+        if novo.is_file():
+            final = novo
+            previa = Path(r2.get("previa") or final)
+            previa = previa if previa.is_absolute() else pasta / previa
+            r["legenda_post"] = r2.get("legenda_post") or r.get("legenda_post")
+            r["aprovado"], r["motivo"] = r2.get("aprovado", r.get("aprovado")), r2.get("motivo") or r.get("motivo")
+        qc = conferir_reel(final, pasta, base / "bruto", passo)
+    if ajuste:
         registrar_conferencia(c, conferir_ajuste(c, final, pasta, prints, passo), cid)
-    # o vídeo existe: vai para a prévia mesmo com avisos da conferência automática (quem decide é uma pessoa)
+    enviar_folha(c, pasta, qc, modo=modo, corrigiu=corrigiu, desfeito=desfeito, tempo_s=round(time.time() - inicio),
+                 montagem=(etapas.get("montagem") or {}).get("graves"))
+    # o vídeo existe: vai para a prévia mesmo com avisos da conferência automática (quem decide é uma pessoa); defeito medido
+    # que sobrou chega marcado "DEFEITO NA CONFERÊNCIA" e não vai sozinho para a Publicação
+    avisos = ([] if r.get("aprovado") else [r.get("motivo") or "a conferência automática apontou problemas"]) + qc["avisos"][:3]
     entregar_previa(c, final, previa if previa.is_file() else final, cid, r.get("legenda_post"), pasta,
-                    aviso=None if r.get("aprovado") else (r.get("motivo") or "a conferência automática apontou problemas"))
+                    aviso="; ".join(avisos) or None, graves=qc["graves"], reel=True)
 
 
-def entregar_previa(c, final, previa, cid, legenda, pasta, aviso=None):
+def enviar_folha(c, pasta, qc, **extra):
+    """A folha do reel (aba Reels › Folha): o que a conferência mediu, quantos ajustes, quanto tempo. Sem o SQL novo, só fica local."""
+    hist_arq = pasta / "qc_historico.json"
+    try:
+        hist = json.loads(hist_arq.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        hist = []
+    hist.append({"ts": time.strftime("%Y-%m-%d %H:%M"), "ajuste": bool(c.get("ajuste")), "graves": len(qc.get("graves") or [])})
+    gravar_atomico(hist_arq, json.dumps(hist[-30:], ensure_ascii=False))
+    folha = {"versao": versao_plugin(), "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "duracao": qc.get("duracao"),
+             "graves": (qc.get("graves") or [])[:20], "avisos": (qc.get("avisos") or [])[:20], "plano": qc.get("plano") or {},
+             "ouvido": [{k: x.get(k) for k in ("item", "sev", "t", "obs", "etapa", "texto", "liberado")} for x in (qc.get("ouvido") or [])][:40],
+             "bruto": qc.get("bruto"), "bruto_tam": qc.get("bruto_tam"), "ajustes": sum(1 for h in hist if h["ajuste"]),
+             "rodadas": len(hist), **extra}
+    try:
+        srv("qc", id=c["id"], qc=folha)
+    except Exception as e:
+        log("folha do reel", c["id"], "não foi para a central:", e)
+
+
+CORRIGE_REEL = """Você é o FabI.Ano corrigindo o reel {cid} que você acabou de editar, sem ninguém olhando: não pergunte nada.
+A conferência MEDIU estes defeitos no vídeo final {final} (tempo em segundos do vídeo; entre colchetes, a etapa onde nasce):
+{defeitos}
+Avisos (corrija se for simples; não são obrigatórios):
+{avisos}
+Corrija cada defeito NA ETAPA indicada (limpeza de takes, montagem/emenda, legenda, plano visual, mix), partindo dos arquivos que já
+existem nesta pasta: não refaça do zero e não mude o que está certo. Siga o mesmo estilo:
+{receita}
+Depois renderize de novo (rascunho primeiro; final na qualidade da receita UMA vez). Se um defeito for alarme falso (ex.: a palavra existe
+no bruto), diga qual e por quê no "motivo".
+Responda APENAS com JSON: {{"aprovado": true|false, "motivo": "uma linha", "legenda_post": "legenda curta para o post",
+"final": "caminho do vídeo final", "previa": "caminho de uma prévia leve (pode ser o próprio final)"}}"""
+
+
+def conferir_montagem_reel(montagem, pasta, bruto):
+    try:
+        import qc_reel
+        return qc_reel.conferir_montagem(Path(montagem), Path(pasta), bruto)
+    except Exception as e:
+        log("conferência da montagem do reel não rodou:", e)
+        return {"graves": [], "avisos": []}
+
+
+def conferir_reel(final, pasta, bruto, passo):
+    """Conferência medida do reel (qc_reel.py): {"graves": [...], "avisos": [...]}. Se ela mesma quebrar, vira aviso e o reel segue."""
+    passo("Conferência medida do reel")
+    try:
+        import qc_reel
+        res = qc_reel.conferir(Path(final), Path(pasta), bruto)
+        (Path(pasta) / "qc_reel.json").write_text(json.dumps(res, ensure_ascii=False, indent=1), encoding="utf-8")
+        return res
+    except Exception as e:
+        log("conferência do reel não rodou:", e)
+        return {"graves": [], "avisos": ["conferência medida não rodou ({})".format(str(e)[:120])]}
+
+
+def entregar_previa(c, final, previa, cid, legenda, pasta, aviso=None, graves=None, reel=False):
     """Prévia leve no bucket (player da página) + final no Drive "2. PARA APROVAR/Prévias da IA"; o corte vai para 'previa'."""
     srv("corte", id=c["id"], etapa="Prévia")
     duv, _ = aviso_enquadramento(Path(final).parent.parent / "work" / cid)
@@ -5170,7 +5432,8 @@ def entregar_previa(c, final, previa, cid, legenda, pasta, aviso=None):
     except (OSError, ValueError):
         pass
     try:   # defeito grave que sobrou nos gates (legenda fora da fala, palavra cortada): marcado, não entra na aprovação automática
-        graves = json.loads((Path(final).parent.parent / "work" / cid / "qc_grave.json").read_text(encoding="utf-8"))
+        if graves is None:   # o reel manda os dele; o corte lê o que os gates gravaram
+            graves = json.loads((Path(final).parent.parent / "work" / cid / "qc_grave.json").read_text(encoding="utf-8"))
         if graves:
             aviso = "DEFEITO NA CONFERÊNCIA: " + " | ".join(re.sub(r"\s*\(usuário[^)]*\)|\s*->.*$", "", m)[:110] for m in graves[:3]) + ("; " + aviso if aviso else "")
     except (OSError, ValueError):
@@ -5184,7 +5447,10 @@ def entregar_previa(c, final, previa, cid, legenda, pasta, aviso=None):
             import ferramentas_mcp
             t = next(Path(final).parent.parent.glob("work/{}/transcript.txt".format(cid)), None)
             r = ferramentas_mcp.chamar({"acao": "texto", "ferramenta": "openrouter", "modelo": "anthropic/claude-haiku-5.5", "etapa": "textos_post",
-                                        "instrucao": "Escreva a legenda de um Reels do CW Cast (podcast da Cardápio Web para donos de restaurante e delivery) "
+                                        "instrucao": ("Escreva a legenda de um Reels da Cardápio Web (sistema para restaurantes e delivery) para este vídeo: "
+                                                      "2 a 3 linhas, gancho na primeira, a mesma chamada que o vídeo faz no fim (ex.: comente a palavra), "
+                                                      "no máximo 3 hashtags. Só a legenda.") if reel else
+                                                     "Escreva a legenda de um Reels do CW Cast (podcast da Cardápio Web para donos de restaurante e delivery) "
                                                      "para este corte: 2 a 3 linhas, gancho na primeira, chamada para ouvir o episódio, no máximo 3 hashtags. Só a legenda.",
                                         "texto": "Título: {}\n\n{}".format(c["titulo"], t.read_text(encoding="utf-8")[:6000] if t else ""), "trabalho": "esteira"}, timeout=120)
             legenda = (r.get("texto") or "").strip()
