@@ -28,6 +28,7 @@ from pathlib import Path
 
 VIDEO = re.compile(r"\.(mp4|mov|mkv|m4v)$", re.I)
 MAX_S = float(os.environ.get("CW_REEL_MAX") or 90)
+SO_AVISO = {x.strip() for x in (os.environ.get("CW_QC_SO_AVISO") or "R8,R10").split(",") if x.strip()}   # R8 voz de fundo, R10 fala escondida
 VINHETA_S = 4.0   # o fim do Reels-CW-01 é a vinheta (3,7 s): preto e imagem parada ali não contam
 W, H = 1080, 1920   # coordenadas do plano do motor reelscw
 # área segura (px em 1080x1920). O motor já põe a legenda entre 1215 e 1700 e as pílulas a partir de 190: os limites
@@ -211,8 +212,10 @@ def ouvir(final, pasta, bruto, cenas=True, so=None, nome="qc_reel_ouvido.json"):
         x["texto"] = q[0] if q else (x.get("obs") or "")
         x["liberado"] = (x.get("obs") or "").startswith("LIBERADO")
         txt = "{} {:.1f} s: {} [{}]".format(x.get("item"), float(x.get("t") or 0), x.get("obs") or "", x.get("etapa") or "")
-        if x.get("sev") in ("BLOCKER", "HIGH"):
+        if x.get("sev") in ("BLOCKER", "HIGH") and x.get("item") not in SO_AVISO:
             graves.append(txt)
+        elif x.get("sev") in ("BLOCKER", "HIGH"):   # alarme que erra muito em vídeo de rua e em trecho acelerado: aviso, não correção
+            avisos.append("(confira) " + txt)
         elif x.get("sev") == "MEDIUM":
             avisos.append(txt)
     return graves, avisos, achados

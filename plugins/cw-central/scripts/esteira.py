@@ -4880,9 +4880,11 @@ PARA SER RÁPIDO (vale por cima da receita):
 - Revisão das legendas (obrigatória): assim que a transcrição palavra por palavra do estilo estiver pronta (ex.: palavras.json depois
   do "analisar") e ANTES do plano/montagem, rode: python3 {legendas} revisar <arquivo de palavras> --contexto "{titulo}"
   (corrige marcas, nomes e termos pelo dicionário do time; o tempo das palavras não muda).
-- Rascunho primeiro: enquanto ajusta (plano, montagem, conferência e correções), monte na resolução menor (ex.: --res 1080x1920).
-  Só quando a conferência aprovar, renderize UMA vez na qualidade final da receita (ex.: 2160x3840) e entregue esse arquivo.
-  Nunca monte em 4K mais de uma vez.
+- Resolução: TUDO em 1080x1920 (--res 1080x1920), inclusive o final: é o máximo que Instagram e TikTok mostram e o render
+  sai 3–4x mais rápido. Não renderize em 4K (2160x3840), mesmo que a receita diga.
+- Não escreva compositor nem mixador próprio: o montar do estilo (com o edicao.json) faz corte, efeitos, trilha e mix. Script próprio
+  só se o montar não tiver o recurso, e diga no "motivo".
+- Não grave memória, anotações nem arquivos de aprendizado: só o vídeo e o JSON da resposta.
 """
 RESPOSTA_REEL = """
 Responda APENAS com JSON: {"aprovado": true|false, "motivo": "uma linha", "legenda_post": "legenda curta para o post",
@@ -5139,6 +5141,8 @@ def nao_saiu(c, motivo, estado="reprovado"):
 
 
 MODELO_REEL = os.environ.get("CW_MODELO_REEL", "opus")   # o reel decide corte, ritmo e efeitos: o modelo mais forte (sonnet com CW_MODELO_REEL=sonnet)
+MODELO_EXECUTA = os.environ.get("CW_MODELO_EXECUTA", "sonnet")   # correção e render do ajuste são execução: o modelo mais rápido
+LIMITE_CORRECAO = int(os.environ.get("CW_LIMITE_CORRECAO", "1200"))   # 20 min; passou disso, segue o vídeo de antes com o defeito marcado
 
 REEL_AREAS = {   # área do ajuste -> chaves do plano do reel (cenas-reel.json do Reels-CW-01) que ela pode mudar
     "legenda": {"legenda"}, "fonte": {"legenda"}, "enfase": {"legenda", "camadas"}, "motion": {"camadas", "cenas"},
@@ -5255,8 +5259,8 @@ def produzir_reel(item, pasta, passo):
                  higgs="Higgsfield liberado: até {} geração(ões) (ferramenta cw-studios › gerar).".format(higgs) if higgs else "Higgsfield: não use.",
                  receita=rec or "Reel vertical 1080x1920 no padrão Reels-CW-01 da Cardápio Web.")
 
-    def chamar(instrucao, resposta=RESPOSTA_REEL, limite=5400):
-        return json_final(claude(PRODUCAO_REEL.format(ajuste=instrucao, **comum) + resposta, pasta, MODELO_REEL, ao_passo=passo,
+    def chamar(instrucao, resposta=RESPOSTA_REEL, limite=5400, modelo=None):
+        return json_final(claude(PRODUCAO_REEL.format(ajuste=instrucao, **comum) + resposta, pasta, modelo or MODELO_REEL, ao_passo=passo,
                                  limite=limite, extra_dirs=dirs, higgs=higgs, higgs_lote=lote["id"]))
 
     # briefing de quem mandou (WhatsApp: vem nas instruções do lote; Drive: BRIEFING.txt na pasta) = checklist obrigatório
@@ -5293,7 +5297,7 @@ def produzir_reel(item, pasta, passo):
             log("ajuste do reel", cid, "desfeito fora do pedido:", ", ".join(desfeito))
         fixo = plano.read_text(encoding="utf-8")
         passo("Render do ajuste")
-        r = chamar(RENDER_REEL.format(plano=plano), limite=2700)
+        r = chamar(RENDER_REEL.format(plano=plano), limite=LIMITE_CORRECAO, modelo=MODELO_EXECUTA)
         if plano.read_text(encoding="utf-8") != fixo:   # o render não pode mudar o plano: volta e avisa
             plano.write_text(fixo, encoding="utf-8")
             r["aprovado"], r["motivo"] = False, "o render mexeu no plano (voltei o plano; confira o vídeo). " + (r.get("motivo") or "")
@@ -5316,7 +5320,8 @@ def produzir_reel(item, pasta, passo):
                     log("montagem do reel", cid, "com defeito, corrigindo:", "; ".join(qa["graves"])[:400])
                     passo("Montagem com defeito: corrigindo")
                     try:
-                        rc = chamar(CORRIGE_MONTAGEM.format(montagem=mont, defeitos=lista(qa["graves"])), RESPOSTA_MONTAGEM, limite=2100)
+                        rc = chamar(CORRIGE_MONTAGEM.format(montagem=mont, defeitos=lista(qa["graves"])), RESPOSTA_MONTAGEM, limite=LIMITE_CORRECAO,
+                                    modelo=MODELO_EXECUTA)
                         novo = Path(rc.get("montagem") or mont)
                         novo = novo if novo.is_absolute() else pasta / novo
                         mont = novo if novo.is_file() else mont
@@ -5353,8 +5358,13 @@ def produzir_reel(item, pasta, passo):
     pedido_itens = [i["pedido"] for i in itens] if ajuste else briefing_itens
     pedido = conferir_pedido_reel(pedido_itens, pasta, final)
     faltou = [x for x in pedido if x["status"] == "nao_feito"]
-    corrigiu = bool(qc["graves"] or faltou)
-    if qc["graves"] or faltou:   # defeito medido ou item do pedido não feito: o FabI.Ano corrige uma vez, na mesma pasta, e mede de novo
+    sem_tempo = lambda g: re.sub(r"\d+(\.\d+)?", "", g)[:70]   # o mesmo defeito muda de segundo entre a montagem e o final
+    ja_tentou = {sem_tempo(g) for g in ((etapas.get("montagem") or {}).get("graves") or [])}
+    novos = [g for g in qc["graves"] if sem_tempo(g) not in ja_tentou]
+    if qc["graves"] and not novos and not faltou:   # (1.81.0) o mesmo defeito que a correção da montagem não resolveu: não corrige de novo
+        log("reel", cid, "defeito repetido da montagem; vai marcado, sem segunda correção")
+    corrigiu = bool(novos or faltou)
+    if novos or faltou:   # defeito medido ou item do pedido não feito: o FabI.Ano corrige uma vez, na mesma pasta, e mede de novo
         log("reel", cid, "com defeito/pedido faltando, corrigindo:", "; ".join(qc["graves"] + [x["item"] for x in faltou])[:400])
         passo("Conferência achou defeito ou pedido faltando: corrigindo")
         defeitos = qc["graves"] + ["PEDIDO NÃO FEITO (medido): {} — {}".format(x["item"], x["prova"]) for x in faltou]
@@ -5366,7 +5376,7 @@ def produzir_reel(item, pasta, passo):
         try:
             r2 = json_final(claude(CORRIGE_REEL.format(cid=cid, final=final, defeitos=lista(defeitos), avisos=lista(qc["avisos"], 8),
                                                        receita=rec or "Reels-CW-01"),
-                                   pasta, MODELO_REEL, ao_passo=passo, limite=2700, extra_dirs=dirs, higgs=higgs, higgs_lote=lote["id"]))
+                                   pasta, MODELO_EXECUTA, ao_passo=passo, limite=LIMITE_CORRECAO, extra_dirs=dirs, higgs=higgs, higgs_lote=lote["id"]))
         except Exception as e:   # (1.80.1) antes o corte inteiro falhava e voltava para a fila do zero (r130907: 45 min perdidos)
             log("correção do reel", cid, "não terminou, segue com o vídeo de antes:", str(e)[:200])
             if guardado and guardado.is_file():
@@ -5494,7 +5504,14 @@ def entregar_previa(c, final, previa, cid, legenda, pasta, aviso=None, graves=No
         pass
     caminho = subir_previa(previa, c)
     PREVIAS_DRIVE.mkdir(parents=True, exist_ok=True)
-    nome = "{}_{}{}".format(cid, re.sub(r"[^A-Za-z0-9]+", "-", c["titulo"])[:60].strip("-"), final.suffix)
+    # (1.80.2) o número do corte no nome: os reels do mesmo episódio (r<episódio>) se sobrescreviam no Drive
+    nome = "{}_c{}_{}{}".format(cid, c["id"], re.sub(r"[^A-Za-z0-9]+", "-", c["titulo"])[:60].strip("-"), final.suffix)
+    leve = Path(previa).with_name(Path(previa).stem + "_web.mp4")   # (1.81.0) a prévia leve vai junto: o WhatsApp não baixa o final grande
+    if leve.is_file():
+        try:
+            shutil.copyfile(leve, PREVIAS_DRIVE / (Path(nome).stem + "_web.mp4"))
+        except OSError as e:
+            log("prévia leve no Drive não foi:", e)
     shutil.copyfile(final, PREVIAS_DRIVE / nome)
     if not legenda:   # legenda do post: modelo barato (OpenRouter), a partir da transcrição do corte
         try:

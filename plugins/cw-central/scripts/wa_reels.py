@@ -307,10 +307,15 @@ def cmd_pendentes(a):
                 try:
                     raiz = raiz or raiz_drive()
                     final = raiz / c["final_drive"]
-                    if not final.is_file():
-                        continue   # o Drive deste Mac ainda não baixou: tenta na próxima volta
+                    web = final.with_name(final.stem + "_web.mp4")   # (1.81.0) prévia leve que o servidor já fez: pequena, chega rápido
                     Path(a.saida).mkdir(parents=True, exist_ok=True)
-                    leve = _video_leve(final, Path(a.saida) / "previa-{}.mp4".format(c["id"]))
+                    if web.is_file() and web.stat().st_size <= MAX_WA:
+                        leve = Path(a.saida) / "previa-{}.mp4".format(c["id"])
+                        shutil.copyfile(web, leve)
+                    elif final.is_file():
+                        leve = _video_leve(final, Path(a.saida) / "previa-{}.mp4".format(c["id"]))
+                    else:
+                        continue   # o Drive deste Mac ainda não baixou: tenta na próxima volta
                 except Exception as e:
                     erros.append("prévia do reel {}: {}".format(c["id"], e))
                     continue
