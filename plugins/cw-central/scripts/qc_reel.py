@@ -28,7 +28,8 @@ from pathlib import Path
 
 VIDEO = re.compile(r"\.(mp4|mov|mkv|m4v)$", re.I)
 MAX_S = float(os.environ.get("CW_REEL_MAX") or 90)
-SO_AVISO = {x.strip() for x in (os.environ.get("CW_QC_SO_AVISO") or "R8,R10").split(",") if x.strip()}   # R8 voz de fundo, R10 fala escondida
+def so_aviso():   # R8 voz de fundo, R10 fala escondida + as que o time marcou "não é defeito" 3+ vezes (a esteira calibra a cada reel)
+    return {x.strip() for x in (os.environ.get("CW_QC_SO_AVISO") or "R8,R10").split(",") if x.strip()}
 VINHETA_S = 4.0   # o fim do Reels-CW-01 é a vinheta (3,7 s): preto e imagem parada ali não contam
 W, H = 1080, 1920   # coordenadas do plano do motor reelscw
 # área segura (px em 1080x1920). O motor já põe a legenda entre 1215 e 1700 e as pílulas a partir de 190: os limites
@@ -205,14 +206,14 @@ def ouvir(final, pasta, bruto, cenas=True, so=None, nome="qc_reel_ouvido.json"):
         res = json.loads(saida.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return [], ["conferência de ouvido não rodou: " + ((r.stderr or r.stdout).strip().splitlines() or ["sem saída"])[-1][:200]], []
-    graves, avisos = [], []
+    graves, avisos, so_av = [], [], so_aviso()
     achados = [x for x in res.get("achados") or [] if not so or x.get("item") in so]
     for x in achados:   # "texto" é o que o confere_reel compara para liberar um alarme falso (a 1ª frase entre aspas)
         q = re.findall(r'"([^"]+)"', re.sub(r"^LIBERADO \([^)]*\): ", "", x.get("obs") or ""))
         x["texto"] = q[0] if q else (x.get("obs") or "")
         x["liberado"] = (x.get("obs") or "").startswith("LIBERADO")
         txt = "{} {:.1f} s: {} [{}]".format(x.get("item"), float(x.get("t") or 0), x.get("obs") or "", x.get("etapa") or "")
-        if x.get("sev") in ("BLOCKER", "HIGH") and x.get("item") not in SO_AVISO:
+        if x.get("sev") in ("BLOCKER", "HIGH") and x.get("item") not in so_av:
             graves.append(txt)
         elif x.get("sev") in ("BLOCKER", "HIGH"):   # alarme que erra muito em vídeo de rua e em trecho acelerado: aviso, não correção
             avisos.append("(confira) " + txt)

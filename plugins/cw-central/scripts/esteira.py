@@ -108,9 +108,51 @@ def reels_ligado():
     return _REELS["ligado"]
 
 
+DIRETO = Path(os.environ.get("CW_ENTRADA_DIRETA", "/srv/cw-entrada"))   # (1.82.0) reels do WhatsApp que chegam direto, sem esperar o Drive
+
+
+def direto_de(arquivo):
+    """Cópia direta (WhatsApp → servidor) da pasta do reel, se chegou inteira: a pasta tem .pronto e o .drive com o caminho no Drive."""
+    if not DIRETO.is_dir():
+        return None
+    for d in DIRETO.iterdir():
+        try:
+            if d.is_dir() and (d / ".pronto").is_file() and (d / ".drive").read_text(encoding="utf-8").strip() == arquivo:
+                return d
+        except OSError:
+            continue
+    return None
+
+
+def vigiar_direto():
+    """Registra na hora o reel que chegou direto (o .pronto só é gravado depois da cópia inteira); apaga cópias de mais de 2 dias."""
+    if not DIRETO.is_dir() or not reels_ligado():
+        return
+    for d in DIRETO.iterdir():
+        try:
+            if not d.is_dir():
+                continue
+            if time.time() - d.stat().st_mtime > 2 * 86400:
+                shutil.rmtree(d, ignore_errors=True)
+                continue
+            if not (d / ".pronto").is_file() or (d / ".registrado").exists():
+                continue
+            arquivo = (d / ".drive").read_text(encoding="utf-8").strip()
+            if not arquivo.startswith(str(ENTRADA_REELS.relative_to(DRIVE)) + "/") or ".." in arquivo:
+                continue
+            tam = sum(f.stat().st_size for f in d.rglob("*") if f.is_file() and VIDEO.search(f.name))
+            if tam:
+                srv("registrar", arquivo=arquivo, nome=arquivo.rsplit("/", 1)[-1], tamanho=tam, linha="reels")
+                (d / ".registrado").touch()
+                log("reel chegou direto do WhatsApp:", arquivo.rsplit("/", 1)[-1])
+        except (OSError, ValueError) as e:
+            log("entrada direta:", e)
+
+
 def vigiar_reels():
     """Cada pasta nova em "1. ENVIE AQUI/Reels" vira um reel do FabI.Ano (depois que os arquivos pararem de mudar).
     Pastas que já tinham pronto nos PRONTOS antigos são registradas como arquivadas (não reprocessa o que já foi feito)."""
+    vigiar_direto()
     if not ENTRADA_REELS.is_dir() or not reels_ligado():
         return
     for pasta in sorted(ENTRADA_REELS.iterdir()):
@@ -137,11 +179,15 @@ def preparar_reel(ep):
     bruto = pasta / "bruto"
     try:
         srv("episodio", id=eid, estado="preparando", etapa="copiando a pasta do reel", progresso=10)
+        direto = direto_de(ep["arquivo"])
         for tentativa in range(4):   # o Drive montado às vezes falha no meio de um arquivo grande: tenta de novo
             if bruto.exists():
                 shutil.rmtree(bruto)
             try:
-                shutil.copytree(DRIVE / ep["arquivo"], bruto, copy_function=shutil.copyfile)   # o Drive montado não aceita copiar atributos (dá erro 5)
+                if direto:   # veio direto do WhatsApp: não espera o Drive
+                    shutil.copytree(direto, bruto, copy_function=shutil.copyfile, ignore=shutil.ignore_patterns(".pronto", ".drive", ".registrado"))
+                else:
+                    shutil.copytree(DRIVE / ep["arquivo"], bruto, copy_function=shutil.copyfile)   # o Drive montado não aceita copiar atributos (dá erro 5)
                 break
             except (OSError, shutil.Error) as e:
                 if tentativa == 3:
@@ -163,7 +209,9 @@ def preparar_reel(ep):
             principal, "\n".join("- {} ({:.0f} s)".format(f, ffprobe_dur(f) or 0) for f in videos)), encoding="utf-8")
         srv("episodio", id=eid, estado="pronto", etapa="na produção do FabI.Ano", progresso=100)
         srv("reel_pronto", id=eid)
-        log("reel", eid, "pronto para editar")
+        log("reel", eid, "pronto para editar" + (" (veio direto do WhatsApp)" if direto else ""))
+        if direto:
+            shutil.rmtree(direto, ignore_errors=True)
     except Exception as e:
         log("preparo do reel", eid, "falhou:", traceback.format_exc()[-600:])
         srv("episodio", id=eid, estado="erro", erro=str(e)[:500])
@@ -5218,6 +5266,29 @@ def baixar_liberacoes():
     except Exception as e:   # central sem a ação (SQL não aplicado) ou fora: vale a cópia que já existe
         log("liberações da conferência não vieram:", e)
     os.environ["CW_LIBERACOES"] = str(arq)
+    os.environ["CW_QC_SO_AVISO"] = ",".join(sorted(so_aviso_calibrado(arq)))
+
+
+QC_FIXOS = {"R3", "R4", "R11", "R13"}   # legenda × fala, legenda atrasada, marca e palavrão: nunca viram só aviso
+
+
+def so_aviso_calibrado(arq, minimo=3, dias=30):
+    """(1.82.0) Regra da conferência marcada "não é defeito" 3+ vezes em 30 dias passa a ser só aviso "(confira)" (R8 e R10 já são)."""
+    base = {x.strip() for x in (os.environ.get("CW_QC_SO_AVISO_BASE") or "R8,R10").split(",") if x.strip()}
+    try:
+        libs = json.loads(Path(arq).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return base
+    limite = time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() - dias * 86400))
+    conta = {}
+    for x in libs if isinstance(libs, list) else []:
+        it = str(x.get("item") or "")
+        if re.fullmatch(r"R\d+", it) and it not in QC_FIXOS and str(x.get("data") or "") >= limite:
+            conta[it] = conta.get(it, 0) + 1
+    novos = {k for k, n in conta.items() if n >= minimo}
+    if novos - base:
+        log("conferência calibrada: viram só aviso", ", ".join(sorted(novos - base)), "(marcados como não é defeito {}+ vezes)".format(minimo))
+    return base | novos
 
 
 def versao_plugin():
@@ -5529,11 +5600,12 @@ def entregar_previa(c, final, previa, cid, legenda, pasta, aviso=None, graves=No
             legenda = ""
     cred = next(Path(final).parent.parent.glob("work/{}/creditos.txt".format(cid)), None)   # crédito das fotos livres (CC BY) vai no post
     cred = cred.read_text(encoding="utf-8").strip() if cred else ""
-    (pasta / "legenda_post.txt").write_text((legenda or c["titulo"]) + ("\n\n" + cred if cred and cred not in (legenda or "") else ""), encoding="utf-8")
+    texto_post = (legenda or c["titulo"]) + ("\n\n" + cred if cred and cred not in (legenda or "") else "")
+    (pasta / "legenda_post.txt").write_text(texto_post, encoding="utf-8")
     versao = guardar_versao(Path(final), cid) if Path(final).parent.name == "saida" else None   # o time pode voltar para esta versão
     anterior = {"previa_anterior": c.get("previa"), "arquivo_anterior": c.get("arquivo")} if c.get("ajuste") and c.get("previa") else {}
     srv("corte", id=c["id"], estado="previa", etapa=("esperando aprovação · ⚠ conferência: " + aviso)[:480] if aviso else "esperando aprovação",
-        arquivo=str(versao or final), previa=caminho,
+        arquivo=str(versao or final), previa=caminho, legenda_post=texto_post[:2200],   # (1.82.0) pacote de postagem: a legenda vai junto com a prévia
         final_drive=str((PREVIAS_DRIVE / nome).relative_to(DRIVE)), **anterior)
     log("corte", c["id"], "em prévia")
     avisar_video_pronto(c, final, cid)

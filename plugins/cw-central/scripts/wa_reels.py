@@ -15,6 +15,7 @@ O agente recebe a mensagem no WhatsApp e chama este script; a esteira no servido
                                             aprova ou pede ajuste do reel desta pessoa que está esperando aprovação
   estado   --place P                        como estão os reels desta pessoa
   ouvir    --arquivo AUDIO                  transcreve um áudio do WhatsApp (pedido de ajuste falado), na Groq como o podcast
+  subir    --dir D                          (sozinho, em segundo plano) manda a pasta direto para o servidor, sem esperar o Drive
 
 Saída: sempre JSON numa linha ({"ok": true, ...} ou {"ok": false, "erro": "..."}), com "texto" quando há algo a responder.
 P é o id da conversa do WhatsApp (ex.: 5585999990000@s.whatsapp.net); o número sai dele. Só número ligado a um editor ativo
@@ -43,6 +44,12 @@ RASCUNHOS = CASA / "rascunhos"
 ENTRADA_REL = "CW Cast - Cortes/1. ENVIE AQUI/Reels (câmera + tela)"   # o mesmo ENTRADA_REELS da esteira, a partir da raiz do Drive
 COPIANDO_REL = "CW Cast - Cortes/_sistema (não mexer)/WhatsApp (copiando)"
 MAX_WA = 15 * 1024 * 1024   # o WhatsApp aceita vídeo de até 16 MB: a prévia leve fica abaixo disso
+SUBINDO = CASA / "subindo"   # (1.82.0) cópia que vai direto para o servidor (o Drive continua como reserva)
+SERVIDOR = os.environ.get("CW_WA_SERVIDOR", "cw-studios-servidor")
+ZONA = os.environ.get("CW_WA_ZONA", "us-central1-a")
+PROJETO = os.environ.get("CW_WA_PROJETO", "cw-cast-dashboard")
+DIRETO_REMOTO = "/srv/cw-entrada"
+FUSO = "America/Sao_Paulo"
 
 
 def saida(**x):
@@ -235,11 +242,106 @@ def _enviar(est, numero):
     shutil.rmtree(tmp, ignore_errors=True)
     shutil.copytree(pasta, tmp)
     os.replace(tmp, destino)
-    shutil.rmtree(pasta, ignore_errors=True)
+    subir_direto(pasta, rel)
     est["rascunhos"].pop(numero, None)
     est.setdefault("pedidos", {})[rel] = {"numero": numero, "place": r["place"], "nome": r.get("nome"), "titulo": r.get("titulo"),
                                          "criado": time.time()}
     return nome
+
+
+def gcloud():
+    return shutil.which("gcloud") or "/opt/homebrew/bin/gcloud"
+
+
+def subir_direto(pasta, rel):
+    """Move o rascunho para "subindo" e manda para o servidor em segundo plano (o agente não espera). Falhou: o Drive leva."""
+    slug = "wa-{}-{}".format(time.strftime("%Y%m%d-%H%M%S"), re.sub(r"\D", "", Path(pasta).parent.name)[-4:] or "x")
+    alvo = SUBINDO / slug
+    try:
+        alvo.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(pasta), str(alvo))
+        (alvo / ".drive").write_text(rel, encoding="utf-8")
+        log = open(CASA / "subir.log", "a")
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "subir", "--dir", str(alvo)], stdout=log, stderr=log,
+                         stdin=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        shutil.rmtree(pasta, ignore_errors=True)
+        shutil.rmtree(alvo, ignore_errors=True)
+
+
+def cmd_subir(a):
+    """gcloud scp pelo túnel do Google (IAP) para /srv/cw-entrada/.tmp-<slug>; só depois de inteira vira <slug> com .pronto."""
+    d = Path(a.dir)
+    if not d.is_dir() or d.parent != SUBINDO:
+        return saida(ok=False, erro="pasta fora de subindo")
+    base = [gcloud(), "compute", "--project", PROJETO]
+    alvo = "{}/{}".format(DIRETO_REMOTO, d.name)
+    inicio = time.time()
+    try:
+        subprocess.run(base + ["scp", "--zone", ZONA, "--tunnel-through-iap", "--recurse", "--quiet", str(d),
+                               "{}:{}/.tmp-{}".format(SERVIDOR, DIRETO_REMOTO, d.name)], check=True, timeout=3600, capture_output=True)
+        subprocess.run(base + ["ssh", SERVIDOR, "--zone", ZONA, "--tunnel-through-iap", "--quiet", "--command",
+                               "mv {r}/.tmp-{n} {a} && chmod -R a+rwX {a} && touch {a}/.pronto".format(r=DIRETO_REMOTO, n=d.name, a=alvo)],
+                       check=True, timeout=300, capture_output=True)
+        print(time.strftime("%Y-%m-%d %H:%M:%S"), d.name, "no servidor em {:.0f} s".format(time.time() - inicio), flush=True)
+        return saida(ok=True)
+    except (subprocess.SubprocessError, OSError) as e:   # servidor desligado, sem rede: a pasta do Drive chega do jeito de sempre
+        err = getattr(e, "stderr", b"") or b""
+        print(time.strftime("%Y-%m-%d %H:%M:%S"), d.name, "não subiu direto:", str(e)[:200], err.decode(errors="replace")[-300:], flush=True)
+        return saida(ok=False, erro="não subiu direto (o Drive leva)")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def info():
+    try:
+        return rpc("cw_wa_info") or {}
+    except central.ErroCentral:   # SQL da 1.82.0 ainda não aplicado: sem previsão
+        return {}
+
+
+def hora(ts):
+    from zoneinfo import ZoneInfo
+    return datetime.fromtimestamp(ts, ZoneInfo(FUSO)).strftime("%Hh%M")
+
+
+def _ts(iso):
+    try:
+        return datetime.fromisoformat(str(iso).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def previsao(inf, corte=None, novo=False):
+    """Hora prevista da prévia, pela mediana dos últimos reels e pela fila (3 operários). None = sem dado."""
+    media = float(inf.get("media_s") or 0)
+    if not media or not inf.get("ligado"):
+        return None
+    fila = inf.get("fila") or []
+    ondas = lambda n: (n + int(inf.get("produzindo") or 0)) // 3
+    agora = time.time()
+    if novo:
+        return agora + float(inf.get("preparo_s") or 300) + media * (1 + ondas(len(fila)))
+    if not corte:
+        return None
+    if corte.get("estado") == "produzindo":
+        ini = _ts(corte.get("iniciado")) or agora
+        return max(agora + 300, ini + media)
+    if corte.get("estado") == "na_fila":
+        pos = fila.index(corte["id"]) if corte["id"] in fila else len(fila)
+        return agora + media * (1 + ondas(pos))
+    return None
+
+
+DESLIGADO = "O servidor de edição está desligado agora (ele liga às 7h30, de segunda a sexta). Seu reel começa assim que ele ligar."
+
+
+def texto_inicio(inf):
+    if inf and not inf.get("ligado"):
+        return "Recebido! " + DESLIGADO
+    p = previsao(inf, novo=True) if inf else None
+    return "Começando! O FabI.Ano vai editar e eu te mando a prévia aqui para você aprovar." + (
+        " Previsão: por volta das {}.".format(hora(p)) if p else "")
 
 
 def cmd_enviar(a):
@@ -251,7 +353,7 @@ def cmd_enviar(a):
         nome = _enviar(est, numero)
     finally:
         gravar(ESTADO, est)
-    return saida(ok=True, pasta=nome, texto="Começando! O FabI.Ano vai editar e eu te mando a prévia aqui para você aprovar.")
+    return saida(ok=True, pasta=nome, texto=texto_inicio(info()))
 
 
 def _video_leve(origem, destino):
@@ -279,8 +381,7 @@ def cmd_pendentes(a):
         if time.time() - float(r.get("ultimo") or 0) >= espera:
             try:
                 _enviar(est, numero)
-                acoes.append({"place": r["place"], "chave": "inicio:" + r["dir"],
-                              "texto": "Começando o seu reel! Eu te mando a prévia aqui para você aprovar."})
+                acoes.append({"place": r["place"], "chave": "inicio:" + r["dir"], "texto": texto_inicio(info())})
             except Exception as e:
                 erros.append("rascunho de {}: {}".format(numero, e))
     gravar(ESTADO, est)
@@ -320,13 +421,16 @@ def cmd_pendentes(a):
                     erros.append("prévia do reel {}: {}".format(c["id"], e))
                     continue
                 ajuste = " (com o ajuste que você pediu)" if c.get("ajuste") else ""
+                teste = "\nÉ um teste de uma versão nova do estilo de edição." if c.get("teste") else ""
+                leg = (c.get("legenda_post") or "").strip()
+                leg = "\n📝 Legenda sugerida para o post:\n{}\n".format(leg[:600]) if leg else ""
                 ck = c.get("checklist") or []
                 ic = {"feito": "✅", "nao_feito": "❌", "sem_medida": "❓"}
                 lista = ("\n" + "\n".join("{} {}".format(ic.get(x.get("status"), "❓"), (x.get("item") or "")[:90]) for x in ck[:10])
                          + ("\n❓ = confira você no vídeo" if any(x.get("status") == "sem_medida" for x in ck) else "") + "\n") if ck else "\n"
                 acoes.append({"place": place, "chave": ch, "arquivo": str(leve), "corte": c["id"],
                               "texto": "Seu reel ficou pronto{}! 🎬{}Responda *aprovado* para mandar para a Publicação, ou diga o que mudar "
-                                       "(pode ser texto ou áudio, com o momento, ex.: \"no 0:12 tira a pílula\").".format(ajuste, lista)})
+                                       "(pode ser texto ou áudio, com o momento, ex.: \"no 0:12 tira a pílula\").{}{}".format(ajuste, lista, teste, leg)})
             elif c["estado"] in ("erro", "reprovado") and c.get("erro") and not str(c.get("erro")).startswith("↻"):
                 ch = "erro:{}:{}".format(c["id"], c.get("atualizado"))
                 if ch not in avisados:
@@ -382,14 +486,34 @@ def cmd_estado(a):
     linhas = []
     if numero in est.get("rascunhos", {}):
         linhas.append("Tenho {} arquivo(s) seu(s) esperando você dizer *pronto*.".format(len(est["rascunhos"][numero]["arquivos"])))
-    NOMES = {"na_fila": "na fila", "produzindo": "editando", "previa": "esperando sua aprovação", "aprovado": "aprovado",
-             "entregue": "entregue na Publicação", "erro": "com erro", "reprovado": "não saiu", "pausado": "pausado"}
-    for p in _meus(numero)[-5:]:
-        nome = p["pasta"].rsplit("/", 1)[-1]
-        cs = p.get("cortes") or []
-        situ = ", ".join(NOMES.get(c["estado"], c["estado"]) + (" ({})".format(c["etapa"]) if c["estado"] == "produzindo" and etapa_legivel(c.get("etapa")) else "")
-                         for c in cs) or (p.get("episodio") or {}).get("estado") or "chegando no servidor"
-        linhas.append("• {}: {}".format(nome, situ))
+    NOMES = {"na_fila": "na fila", "produzindo": "editando", "previa": "pronto, esperando sua aprovação (a prévia está aqui na conversa)",
+             "aprovado": "aprovado, indo para a Publicação", "entregue": "entregue na Publicação", "erro": "com erro (a gestão já vê na Central)",
+             "reprovado": "não saiu (a gestão já vê na Central)", "pausado": "pausado pela gestão"}
+    EP = {"chegou": "chegou no servidor, vai começar", "preparando": "chegou no servidor, preparando o vídeo", "erro": "com erro ao preparar (a gestão já vê na Central)"}
+    inf = info()
+    meus = _meus(numero)
+    ativos = [p for p in meus if any(c["estado"] in ("na_fila", "produzindo", "previa") for c in p.get("cortes") or [])
+             or (not p.get("cortes") and time.time() - (_ts(p.get("criado")) or 0) < 86400)]
+    for p in (ativos or meus)[-5:]:
+        nome = re.sub(r"^WA \d{4}-\d{2}-\d{2} (\d{2})h(\d{2}) ", r"enviado às \1h\2 · ", p["pasta"].rsplit("/", 1)[-1])
+        partes = []
+        for c in p.get("cortes") or []:
+            t = NOMES.get(c["estado"], c["estado"])
+            if c["estado"] == "produzindo":
+                ini = _ts(c.get("iniciado"))
+                t += (" ({})".format(c["etapa"]) if etapa_legivel(c.get("etapa")) else "") + (" há {} min".format(int((time.time() - ini) // 60)) if ini else "")
+            if c["estado"] == "na_fila" and c["id"] in (inf.get("fila") or []):
+                t += " ({}º)".format((inf.get("fila") or []).index(c["id"]) + 1)
+            prev = previsao(inf, c)
+            if prev:
+                t += " · previsão: por volta das " + hora(prev)
+            partes.append(("ajuste: " if c.get("ajuste") and c["estado"] in ("na_fila", "produzindo") else "") + t)
+        if not partes:
+            ep = p.get("episodio") or {}
+            partes.append(EP.get(ep.get("estado"), "a caminho do servidor") if ep else "a caminho do servidor")
+        linhas.append("• {}: {}".format(nome, "; ".join(partes)))
+    if inf and not inf.get("ligado") and any(c["estado"] in ("na_fila", "produzindo") for p in meus for c in p.get("cortes") or []):
+        linhas.append(DESLIGADO)
     return saida(ok=True, texto="\n".join(linhas) or "Não achei nenhum reel seu nos últimos 30 dias.")
 
 
@@ -432,12 +556,14 @@ def main():
     p.add_argument("--espera", type=int, default=300)
     p = sub.add_parser("ouvir")
     p.add_argument("--arquivo", required=True)
+    p = sub.add_parser("subir")
+    p.add_argument("--dir", required=True)
     p = sub.add_parser("avisado")
     p.add_argument("--chave", action="append", required=True)
     a = ap.parse_args()
     try:
         return {"entrar": cmd_entrar, "receber": cmd_receber, "enviar": cmd_enviar, "pendentes": cmd_pendentes, "avisado": cmd_avisado,
-                "decidir": cmd_decidir, "estado": cmd_estado, "ouvir": cmd_ouvir, "briefing": cmd_briefing}[a.cmd](a)
+                "decidir": cmd_decidir, "estado": cmd_estado, "ouvir": cmd_ouvir, "briefing": cmd_briefing, "subir": cmd_subir}[a.cmd](a)
     except (central.ErroCentral, RuntimeError, ValueError, OSError, subprocess.SubprocessError) as e:
         return saida(ok=False, erro=str(e))
 
