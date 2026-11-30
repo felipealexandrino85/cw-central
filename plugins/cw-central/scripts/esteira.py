@@ -823,6 +823,20 @@ def garantir_bruto(ep):
         raise RuntimeError("o vídeo deste episódio tinha saído do servidor e não consegui copiar do Drive de novo; veja o erro do episódio")
 
 
+def texto_desempenho(linha):
+    """(1.84.0) Os cortes desta linha que mais e menos deram view no Instagram: a escolha dos momentos aprende com o que funcionou."""
+    try:
+        d = srv("desempenho", linha=linha) or {}
+    except Exception:
+        return ""
+    if int(d.get("n") or 0) < 6:
+        return ""
+    fmt = lambda xs: "\n".join("- \"{}\" (gancho: {}) — {} views{}".format(x.get("titulo"), x.get("gancho") or "—", x.get("views"),
+                                                                       ", retenção {:.0f}%".format(float(x["ret"])) if x.get("ret") is not None else "") for x in xs)
+    return ("\n\nO QUE JÁ FUNCIONOU NO INSTAGRAM (cortes desta linha nos últimos 4 meses; use como referência de tema e de gancho, "
+            "sem copiar):\nMAIS VISTOS:\n{}\nMENOS VISTOS:\n{}").format(fmt(d.get("melhores") or []), fmt(d.get("piores") or []))
+
+
 def selecionar(lote, ep, estilo=None):
     pasta = BASE / str(ep["id"])
     try:
@@ -849,6 +863,7 @@ def selecionar(lote, ep, estilo=None):
             if usados:
                 prompt += ("\n\nESTES TRECHOS JÁ FORAM USADOS em cortes do canal oficial: escolha momentos DIFERENTES, sem sobrepor nenhum deles "
                            "(segundos do episódio): " + json.dumps(usados))
+        prompt += texto_desempenho(lote.get("linha") or "cortes")
         titeu = lote.get("linha") == "cortes" or (estilo or {}).get("slug") == "cw-cast-timeu" or formato_glautin(estilo)
         n_res = max(2, int(lote["quantidade"]) // 2) if formato_canal2(estilo) or formato_nanquim(estilo) or titeu else 0
         if n_res:   # Zeca, Nanquim e Titeu (Felipe, 16/11/2026): reservas para trocar os trechos em que quem fala não aparece na imagem
@@ -1248,6 +1263,9 @@ def papeis_do_mapa(mapa):
     CW Cast se repete, o convidado não). {} se não dá para saber (nenhum outro episódio, ou todos/ninguém reconhecido)."""
     import numpy as np
     mapa = Path(mapa)
+    conf = papeis_confirmados(mapa)   # (1.84.0) o que o time confirmou na Central vale acima do palpite pelo rosto
+    if conf:
+        return conf
     try:
         pessoas = json.loads(mapa.read_text(encoding="utf-8")).get("pessoas") or []
     except (OSError, ValueError):
@@ -1600,11 +1618,28 @@ def broll_usados_fora(W, cid):
     return usados
 
 
+_RECUSADAS = {"ts": 0, "nomes": [], "temas": []}
+
+
+def imagens_recusadas():
+    """(1.84.0) Imagens que o time recusou num ajuste (banco de imagens da Central): nunca mais entram. Cache de 10 min."""
+    if time.time() - _RECUSADAS["ts"] > 600:
+        try:
+            d = srv("imagens") or {}
+            _RECUSADAS.update(ts=time.time(), nomes=[x.get("nome") for x in d.get("recusadas") or [] if x.get("nome")],
+                              temas=["{} ({})".format(x.get("tema"), x.get("motivo") or "recusada") for x in d.get("recusadas") or [] if x.get("tema")][:40])
+        except Exception:
+            _RECUSADAS["ts"] = time.time()
+    return _RECUSADAS
+
+
 def nomes_broll_proibidos(W, cid):
     try:
-        return sorted({v.get("arquivo") or "?" for v in broll_usados_fora(W, cid).values()})[:60]
+        usados = sorted({v.get("arquivo") or "?" for v in broll_usados_fora(W, cid).values()})[:60]
     except Exception:
-        return []
+        usados = []
+    rec = imagens_recusadas()
+    return usados + ["{} (recusada pelo time)".format(n) for n in rec["nomes"][:60]]
 
 
 def broll_parado(p):
@@ -1624,6 +1659,7 @@ def broll_parado(p):
 
 def problemas_broll(W, cid, plan):
     fora, vistos, probs = broll_usados_fora(W, cid), {}, []
+    recusadas = set(imagens_recusadas()["nomes"])
     for b, p in _broll_do_plano(plan, W):
         rot = "{} (em {:.1f} s)".format(b.get("file"), float(b.get("start") or 0))
         if not p.is_file():
@@ -1634,12 +1670,16 @@ def problemas_broll(W, cid, plan):
             probs.append((b, rot + ": repete o b-roll " + vistos[h]))
         elif h in fora:
             probs.append((b, rot + ": já foi usado no corte " + str(fora[h].get("corte"))))
+        elif p.name in recusadas:
+            probs.append((b, rot + ": o time recusou esta imagem num ajuste"))
         elif broll_parado(p):
             probs.append((b, rot + ": é imagem parada, não vídeo"))
         vistos.setdefault(h, str(b.get("file")))
     g = _foto_gancho(plan, W)   # a foto do gancho também nunca repete a de outro corte (o time reclamou 3 vezes)
     if g and g.is_file() and _sha_arq(g) in fora:
         probs.append((None, "FOTO DO GANCHO ({}): já foi usada no corte {}".format(g.name, fora[_sha_arq(g)].get("corte"))))
+    elif g and g.name in recusadas:
+        probs.append((None, "FOTO DO GANCHO ({}): o time recusou esta imagem num ajuste".format(g.name)))
     return probs
 
 
@@ -2740,9 +2780,76 @@ def mapa_do_episodio(pasta_ep):
                     log("mapa do episódio", pasta_ep.name, "não saiu:", e)
                     arq.write_text(json.dumps({"ok": False, "motivo": str(e)[:200]}), encoding="utf-8")
     try:
-        return arq if json.loads(arq.read_text(encoding="utf-8")).get("ok") else None
+        ok = json.loads(arq.read_text(encoding="utf-8")).get("ok")
     except (OSError, ValueError):
         return None
+    if ok and bruto and not (pasta_ep / ".rostos_enviados").exists():   # (1.84.0) a Central mostra o rosto de cada pessoa
+        (pasta_ep / ".rostos_enviados").touch()
+        threading.Thread(target=enviar_rostos, args=(pasta_ep, arq, bruto), daemon=True).start()
+    return arq if ok else None
+
+
+def enviar_rostos(pasta_ep, arq_mapa, bruto, n=48):
+    """Um recorte pequeno do rosto de cada pessoa do mapa (o maior rosto achado em ~48 quadros do episódio), para o time
+    confirmar quem é host e quem é convidado na Central. Só a imagem vai; a ficha (vetor do rosto e da voz) fica no servidor."""
+    import base64
+    import cv2
+    import numpy as np
+    try:
+        pessoas = [p for p in json.loads(Path(arq_mapa).read_text(encoding="utf-8")).get("pessoas") or [] if any(p.get("rosto") or [])]
+        dur = ffprobe_dur(bruto) or 0
+        if not pessoas or dur < 10:
+            return
+        R = np.array([p["rosto"] for p in pessoas], float)
+        R /= np.linalg.norm(R, axis=1, keepdims=True) + 1e-9
+        yn = sf = None
+        melhor = {}
+        for k in range(n):
+            t = dur * (k + 0.5) / n
+            r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", "{:.2f}".format(t), "-i", str(bruto), "-frames:v", "1", "-vf", "scale=1280:-2",
+                                "-f", "image2pipe", "-vcodec", "png", "-"], capture_output=True, timeout=120)
+            im = cv2.imdecode(np.frombuffer(r.stdout, np.uint8), cv2.IMREAD_COLOR) if r.stdout else None
+            if im is None:
+                continue
+            h_, w_ = im.shape[:2]
+            if yn is None:
+                yn = cv2.FaceDetectorYN.create(str(AQUI / "face_detection_yunet.onnx"), "", (w_, h_), 0.7, 0.3, 5000)
+                sf = cv2.FaceRecognizerSF.create(str(AQUI / "face_recognition_sface.onnx"), "")
+            yn.setInputSize((w_, h_))
+            _, fs = yn.detect(im)
+            for f in fs if fs is not None else []:
+                if f[2] < w_ * 0.03:
+                    continue
+                e = sf.feature(sf.alignCrop(im, f)).flatten()
+                sims = R @ (e / (np.linalg.norm(e) + 1e-9))
+                j = int(sims.argmax())
+                if sims[j] < 0.35 or f[2] <= melhor.get(j, (0,))[0]:   # um quadro contra o centro do grupo do mapa: 0,35 basta (a pessoa certa é a mais perto)
+                    continue
+                x, y, w, hh = [int(v) for v in f[:4]]
+                m = int(max(w, hh) * 0.45)
+                crop = im[max(0, y - m):min(h_, y + hh + m), max(0, x - m):min(w_, x + w + m)]
+                if crop.size:
+                    melhor[j] = (f[2], cv2.resize(crop, (160, int(160 * crop.shape[0] / crop.shape[1]))))
+        saida = []
+        for j, (_, crop) in sorted(melhor.items()):
+            ok, buf = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 80])
+            if ok:
+                saida.append({"id": pessoas[j]["id"], "cx": pessoas[j].get("cx"), "img": "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode()})
+        if saida:
+            srv("rostos", episodio=int(Path(pasta_ep).name), pessoas=saida)
+            log("quem é quem do episódio", Path(pasta_ep).name, ":", len(saida), "rosto(s) na Central para confirmar")
+    except Exception as e:
+        log("rostos do episódio", Path(pasta_ep).name, "não foram:", e)
+
+
+def papeis_confirmados(mapa):
+    """(1.84.0) {pessoa: "host"|"convidado"} que o time confirmou na Central para o episódio do mapa; {} se ninguém confirmou."""
+    try:
+        d = srv("papeis", episodio=int(Path(mapa).parent.name)) or {}
+    except Exception:
+        return {}
+    pap = {int(k): (v or {}).get("papel") for k, v in d.items() if str(k).isdigit() and (v or {}).get("papel") in ("host", "convidado")}
+    return pap if len(set(pap.values())) == 2 else {}
 
 
 FALA_HOST_MIN = 0.8   # fala (frase decidida pela voz) mais curta que isso não move o recorte; a regra vigente pede o host na
@@ -4014,6 +4121,48 @@ Abra cada imagem (Read) antes de usar: tem que mostrar o pedido. Se nada servir,
 {quadros}/folha.jpg. NÃO renderize. Responda APENAS com JSON: {{"ok": true, "trocadas": n, "notas": "uma linha"}}"""
 
 
+def registrar_recusadas(work, c, lote):
+    """(1.84.0) Banco de imagens: a imagem que o time mandou trocar ou tirar vira recusada (nenhum corte usa de novo)."""
+    try:
+        pl = json.loads((Path(work) / "plan.json").read_text(encoding="utf-8"))
+        try:
+            cenas = json.loads((Path(work) / "cenas_fluido.json").read_text(encoding="utf-8")).get("cenas") or []
+        except (OSError, ValueError):
+            cenas = []
+        vis = [(Path(str(b.get("file") or "")).name, float(b.get("start") or 0), float(b.get("start") or 0) + float(b.get("dur") or 0)) for b in pl.get("broll") or []]
+        vis += [(Path(str(x.get("imagem") or "")).name, float(x.get("t0") or 0), float(x.get("t1") or x.get("t0") or 0)) for x in cenas if x.get("imagem")]
+        tema = lambda n: re.sub(r"^(pixabay|pexels|pxb|web|ia|gancho)_|_(vert_)?(pxb|pexels)?\d+$", "", Path(n).stem).replace("_", " ").strip()[:120]
+        for o in c.get("edicoes") or []:
+            nomes = []
+            if o.get("tipo") in ("momento_trocar", "momento_remover") and o.get("t") is not None:
+                nomes = [n for n, a, b in vis if n and a - 0.6 <= float(o["t"]) <= b + 0.6]
+            elif o.get("tipo") == "foto_gancho":
+                nomes = [Path(str((pl.get("hook") or {}).get("media") or "")).name]
+            for n in [x for x in nomes if x]:
+                srv("imagem", nome=n, tema=tema(n), status="recusada", corte=c["id"], linha=lote.get("linha"),
+                    motivo=("pediram: " + o["nota"]) if o.get("nota") else ("tirada" if o.get("tipo") == "momento_remover" else "trocada"))
+        _RECUSADAS["ts"] = 0
+    except Exception as e:
+        log("banco de imagens (recusadas) do corte", c.get("id"), ":", e)
+
+
+def registrar_aprovadas(work, c, linha):
+    """(1.84.0) Banco de imagens: as imagens do corte aprovado ficam como referência do que o time aceita para cada tema."""
+    try:
+        pl = json.loads((Path(work) / "plan.json").read_text(encoding="utf-8"))
+        try:
+            cenas = json.loads((Path(work) / "cenas_fluido.json").read_text(encoding="utf-8")).get("cenas") or []
+        except (OSError, ValueError):
+            cenas = []
+        nomes = [Path(str(b.get("file") or "")).name for b in pl.get("broll") or []] + [Path(str((pl.get("hook") or {}).get("media") or "")).name]
+        nomes += [Path(str(x.get("imagem") or "")).name for x in cenas if x.get("imagem")]
+        for n in {x for x in nomes if x}:
+            srv("imagem", nome=n, tema=re.sub(r"^(pixabay|pexels|pxb|web|ia|gancho)_|_(vert_)?(pxb|pexels)?\d+$", "", Path(n).stem).replace("_", " ").strip()[:120],
+                status="aprovada", corte=c["id"], linha=linha)
+    except Exception as e:
+        log("banco de imagens (aprovadas) do corte", c.get("id"), ":", e)
+
+
 def cenas_a_trocar(work, ops):
     """(1.83.0) "Trocar momento" que cai numa foto do motion (cenas_fluido.json): antes ia para a IA do plano, que só mexe no
     b-roll, e o ajuste reaproveitava o motion antigo; a foto nunca mudava (cortes 263, 391, 630). Devolve as trocas do motion."""
@@ -4366,6 +4515,7 @@ def produzir_timeu(c, lote, ep, W, pasta, passo, higgs, janelas="", estilo=None)
     instrucoes = ("INSTRUÇÕES DA VERSÃO DO ESTILO (valem acima das regras gerais acima):\n" + cortar_receita(rec, 30000) + "\n") if rec else ""
     edicoes_ia = None
     trocas_motion = cenas_a_trocar(work, c.get("edicoes")) if trava else []   # foto do motion: troca no motion, não no plano
+    registrar_recusadas(work, c, lote)
     pedido_gancho = "; ".join(o["nota"].strip() for o in c.get("edicoes") or [] if o.get("tipo") == "foto_gancho" and (o.get("nota") or "").strip())
     if trava and c.get("edicoes"):   # edição direta da Central: o que é mecânico vai direto no plano, sem IA
         passo("Edição direta: " + ", ".join(sorted(trava.areas)))
@@ -5713,6 +5863,12 @@ def entregar(item):
             raise RuntimeError("não consegui entregar: " + (saida.stderr or saida.stdout)[-300:])
         srv("corte", id=c["id"], estado="entregue", etapa="na Publicação", publicacao_id=int(m.group(1)))
         log("corte", c["id"], "entregue P-" + m.group(1))
+        if not reel:   # (1.84.0) as imagens do corte aprovado entram no banco de imagens como aprovadas
+            cid = "l{}c{:02d}".format(c["lote_id"], c["ordem"])
+            base = BASE / str(ep["id"])
+            work = next(iter(list(base.glob("*/work/" + cid)) + list(base.glob("*/*/work/" + cid))), None)
+            if work:
+                registrar_aprovadas(work, c, ep.get("linha"))
     except Exception as e:
         log("entrega do corte", c["id"], "falhou:", e)
         srv("corte", id=c["id"], estado="erro", erro=str(e)[:500])
