@@ -2163,6 +2163,105 @@ def _cruza(js, a, b, folga=0.2):
     return any(a < z - folga and b > x + folga for x, z in js)
 
 
+def emendas_no_silencio(W, cid, plan):
+    """(1.84.2) Emenda que corta palavra: em 14 cortes do Titeu e do Zeca (30/11), 12 de 97 emendas tinham voz dos dois
+    lados do corte. Mede o volume do bruto em blocos de 10 ms, relativo à voz do próprio episódio (o limite fixo de -30 dB
+    do kit não pegava falante mais baixo), e leva a emenda ao silêncio mais perto com o emenda.py do estilo (que anda
+    legenda, planos, b-roll e trilha juntos). Sem silêncio por perto e com o pedaço tirado curto (< 0,8 s): junta os dois
+    trechos em vez de cortar a palavra. Devolve o que mexeu."""
+    import numpy as np
+    ed = W / "scripts" / "emenda.py"
+    if not ed.is_file():
+        return []
+    try:
+        pl = json.loads(Path(plan).read_text(encoding="utf-8"))
+        tr_p = W / pl["transcript"] if not os.path.isabs(pl["transcript"]) else Path(pl["transcript"])
+        src = str(W / pl["source"]) if not os.path.isabs(pl["source"]) else pl["source"]
+    except (OSError, ValueError, KeyError):
+        return []
+
+    def rngs():
+        return [[float(a), float(b)] for a, b in json.loads(tr_p.read_text(encoding="utf-8"))["ranges"]]
+
+    R0 = rngs()
+    if len(R0) < 2:
+        return []
+    ini_a, fim_a = max(0.0, min(a for a, _ in R0) - 1.0), max(b for _, b in R0) + 1.0
+    if fim_a - ini_a > 1800:   # trechos espalhados demais pelo episódio: não vale decodificar tudo
+        return []
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", "%.3f" % ini_a, "-t", "%.3f" % (fim_a - ini_a), "-i", src, "-vn", "-ac", "1",
+                        "-ar", "16000", "-f", "s16le", "-"], capture_output=True, timeout=600)
+    x = np.frombuffer(r.stdout, np.int16).astype(float) / 32768
+    n_ = len(x) // 160
+    if not n_:
+        return []
+    DB = 20 * np.log10(np.sqrt((x[:n_ * 160].reshape(n_, 160) ** 2).mean(1)) + 1e-9)   # 10 ms por bloco, desde ini_a
+
+    def blocos(t0, dur):   # RMS em dB de cada 10 ms do bruto (do áudio lido uma vez só)
+        j0 = max(0, int(round((t0 - ini_a) * 100)))
+        return DB[j0:j0 + int(round(dur * 100))]
+
+    def emenda(*a):
+        r = subprocess.run([sys.executable, "-I", str(ed), str(plan), *[str(x) for x in a]], cwd=str(W), capture_output=True, text=True, timeout=120)
+        return r.returncode == 0 and "OK" in (r.stdout + r.stderr)
+
+    R = R0
+    ref = blocos(R[0][0], min(20.0, R[0][1] - R[0][0]))
+    voz = ref[ref > -50]
+    if not len(voz):
+        return []
+    lim = float(np.percentile(voz, 50)) - 15   # "silêncio" = 15 dB abaixo da voz típica do episódio
+    feitos, pulados, vezes = [], set(), {}
+    for _ in range(40):
+        R, acc, mexeu = rngs(), 0.0, False
+        for i in range(len(R) - 1):
+            acc += R[i][1] - R[i][0]
+            b, a = R[i][1], R[i + 1][0]
+            if abs(a - b) < 0.03 or round(acc, 2) in pulados:   # trechos contíguos: não há emenda de verdade
+                continue
+            fim, depois = blocos(b - 0.05, 0.05), blocos(b, 0.06)
+            ini, antes = blocos(a, 0.05), blocos(a - 0.06, 0.06)
+            corta_fim = len(fim) and fim.max() > lim and len(depois) and depois.max() > lim
+            corta_ini = len(ini) and ini.max() > lim and len(antes) and antes.max() > lim
+            if not (corta_fim or corta_ini):
+                continue
+            ok = False
+            if corta_fim:   # novo fim: 40 ms quietos terminando em t, de b-0,15 a b+0,35 (de preferência depois)
+                blk, t0 = blocos(b - 0.15, 0.5), b - 0.15   # 50 ms quietos antes do novo fim (o mesmo critério da medida)
+                cands = [t0 + (j + 5) * 0.01 for j in range(len(blk) - 4) if blk[j:j + 5].max() < lim]
+                cands = [t for t in cands if abs(t - b) > 0.015]
+                cands = [t for t in cands if t < a - 0.02] if a > b else cands
+                if cands:
+                    t = min(cands, key=lambda t: (t < b - 0.005, abs(t - b)))
+                    ok = emenda("estender", round(acc, 3), round(t, 3))
+                    if ok:
+                        feitos.append("fim {:.1f} s".format(acc))
+            elif corta_ini:   # novo início: 40 ms quietos começando em t, de a-0,35 a a+0,15 (de preferência antes)
+                blk, t0 = blocos(a - 0.35, 0.5), a - 0.35   # 50 ms quietos depois do novo início
+                cands = [t0 + j * 0.01 for j in range(len(blk) - 4) if blk[j:j + 5].max() < lim]
+                cands = [t for t in cands if abs(t - a) > 0.015]
+                cands = [t for t in cands if t > b + 0.02] if a > b else cands
+                if cands:
+                    t = min(cands, key=lambda t: (t > a + 0.005, abs(t - a)))
+                    ok = emenda("aparar_inicio", round(acc, 3), round(t, 3))
+                    if ok:
+                        feitos.append("início {:.1f} s".format(acc))
+            if not ok and 0 < a - b < 0.8:   # fala corrida sem silêncio: devolve o pedaço curto em vez de cortar a palavra
+                ok = emenda("juntar", round(acc, 3))
+                if ok:
+                    feitos.append("juntou {:.1f} s".format(acc))
+            if ok:
+                mexeu = True
+                vezes[round(acc, 1)] = vezes.get(round(acc, 1), 0) + 1
+                if vezes[round(acc, 1)] >= 2:   # a mesma emenda não anda mais de duas vezes (não fica oscilando)
+                    pulados.add(round(acc, 2))
+                break
+            pulados.add(round(acc, 2))
+        if not mexeu:
+            break
+    return feitos
+
+
 def limpar_shots(work):
     """Tira planos de câmera que começam no fim do vídeo ou colados no anterior (o render para com "shot N com duracao
     zero/negativa" e o corte caía no modo Claude, sem o motion do Zeca: l20c06 e l20c08, 04-05/11/2026)."""
@@ -4619,6 +4718,11 @@ def produzir_timeu(c, lote, ep, W, pasta, passo, higgs, janelas="", estilo=None)
         respeitar_editor(work)
         if limpar_shots(work):
             log("planos de câmera do", cid, "colados ou no fim do vídeo: tirados antes do render")
+        if not formato_dark(estilo) and not formato_nanquim(estilo):
+            passo("Emendas no silêncio")
+            em_ = emendas_no_silencio(W, cid, plan)
+            if em_:
+                log("emendas do", cid, "levadas ao silêncio:", ", ".join(em_))
         rodar("Render da prévia", ["scripts/render.py", "work/{}/plan.json".format(cid), "--preview"], tempo=1800)
         rodar("Revisão técnica", ["tools/gates.py", "work/{}/plan.json".format(cid), "--root", ".", "--video", "saida/{}_rascunho.mp4".format(cid),
                                   "--json", "work/{}/gates.json".format(cid), "--replay"], ok=(0, 1, 2))
@@ -4667,6 +4771,10 @@ def produzir_timeu(c, lote, ep, W, pasta, passo, higgs, janelas="", estilo=None)
     sem_logo()
     respeitar_editor(work)
     limpar_shots(work)
+    if not formato_dark(estilo) and not formato_nanquim(estilo):
+        em_ = emendas_no_silencio(W, cid, plan)   # a correção dos gates pode ter mexido nos trechos depois da prévia
+        if em_:
+            log("emendas do", cid, "levadas ao silêncio antes do final:", ", ".join(em_))
     rodar("Render final", ["scripts/render.py", "work/{}/plan.json".format(cid)], tempo=2400)
     rodar("Revisão técnica", ["tools/final_probe.py", "saida/{}.mov".format(cid), "--perfil", "final"], ok=(0, 1))
     final, previa = W / "saida" / "{}.mov".format(cid), W / "saida" / "{}_preview.mp4".format(cid)
