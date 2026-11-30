@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""Reels pelo WhatsApp: o lado do Mac, usado pelo agente "FabI.Ano WhatsApp" do OpenBot.
+
+O agente recebe a mensagem no WhatsApp e chama este script; a esteira no servidor não muda (ela lê a pasta do Drive).
+
+  entrar                                    grava o token do editor "Robô WhatsApp" (pergunta sem mostrar; fica só nesta máquina)
+  receber  --place P --arquivo F [...] [--titulo T]
+                                            guarda os arquivos num rascunho da pessoa (câmera, tela, prints chegam em mensagens separadas)
+  enviar   --place P                        manda o rascunho para "1. ENVIE AQUI/Reels" no Drive e registra o pedido na central
+  pendentes --saida DIR [--espera 300]      envia rascunhos parados há --espera s e devolve o que avisar no WhatsApp
+                                            (prévia pronta, com o vídeo leve em DIR; erro). Depois de postar: avisado --chave
+  avisado  --chave K [...]                  marca o aviso como enviado (não repete)
+  decidir  --place P (--aprovar | --ajuste TEXTO) [--corte ID]
+                                            aprova ou pede ajuste do reel desta pessoa que está esperando aprovação
+  estado   --place P                        como estão os reels desta pessoa
+  ouvir    --arquivo AUDIO                  transcreve um áudio do WhatsApp (pedido de ajuste falado), na Groq como o podcast
+
+Saída: sempre JSON numa linha ({"ok": true, ...} ou {"ok": false, "erro": "..."}), com "texto" quando há algo a responder.
+P é o id da conversa do WhatsApp (ex.: 5585999990000@s.whatsapp.net); o número sai dele. Só número ligado a um editor ativo
+na central (Gestão › WhatsApp) é atendido, e só quem enviou o vídeo decide o próprio reel (a central confere).
+"""
+import argparse
+import getpass
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+AQUI = Path(__file__).resolve().parent
+sys.path.insert(0, str(AQUI))
+import central  # noqa: E402
+
+CASA = Path(os.environ.get("CW_WA_CASA") or Path.home() / ".cw-cortes" / "whatsapp")
+CONFIG = CASA / "robo.json"
+ESTADO = CASA / "estado.json"
+RASCUNHOS = CASA / "rascunhos"
+ENTRADA_REL = "CW Cast - Cortes/1. ENVIE AQUI/Reels (câmera + tela)"   # o mesmo ENTRADA_REELS da esteira, a partir da raiz do Drive
+COPIANDO_REL = "CW Cast - Cortes/_sistema (não mexer)/WhatsApp (copiando)"
+MAX_WA = 15 * 1024 * 1024   # o WhatsApp aceita vídeo de até 16 MB: a prévia leve fica abaixo disso
+
+
+def saida(**x):
+    print(json.dumps(x, ensure_ascii=False))
+    return 0 if x.get("ok", True) else 1
+
+
+def ler(arq, padrao):
+    try:
+        return json.loads(Path(arq).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return padrao
+
+
+def gravar(arq, dados):
+    arq = Path(arq)
+    arq.parent.mkdir(parents=True, exist_ok=True)
+    tmp = arq.with_name(arq.name + ".tmp")
+    tmp.write_text(json.dumps(dados, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, arq)
+
+
+def rpc(funcao, **params):
+    """Chama a central com o token do robô (não o token pessoal desta máquina)."""
+    token = os.environ.get("CW_WA_TOKEN") or ler(CONFIG, {}).get("token")
+    if not token:
+        raise central.ErroCentral("o robô do WhatsApp ainda não entrou: rode 'wa_reels.py entrar' com o token do editor Robô WhatsApp")
+    antes = os.environ.get("CW_CENTRAL_TOKEN")
+    os.environ["CW_CENTRAL_TOKEN"] = token
+    try:
+        return central.rpc(funcao, timeout=30, **params)
+    finally:
+        if antes is None:
+            os.environ.pop("CW_CENTRAL_TOKEN", None)
+        else:
+            os.environ["CW_CENTRAL_TOKEN"] = antes
+
+
+def numero_de(place, numero=None):
+    n = re.sub(r"\D", "", numero or str(place).split("@")[0])
+    if not 12 <= len(n) <= 13:
+        raise ValueError("não consegui ler o número desta conversa ({})".format(place))
+    return n
+
+
+def raiz_drive():
+    """Raiz do drive compartilhado neste Mac (a pasta que tem "CW Cast - Cortes")."""
+    if os.environ.get("CW_WA_DRIVE"):
+        return Path(os.environ["CW_WA_DRIVE"])
+    import publicar
+    base = publicar.pasta_publicacao()
+    if not base:
+        raise RuntimeError("não achei o Google Drive do CW Studios neste Mac (o Google Drive para computador está aberto?)")
+    return base.parent
+
+
+def nome_seguro(t, n=40):
+    t = re.sub(r"[\\/:*?\"<>|\n\r\t]+", " ", t or "").strip()
+    return re.sub(r"\s+", " ", t)[:n].strip()
+
+
+def contato(numero):
+    c = rpc("cw_wa_contato", p_numero=numero)
+    if not c:
+        raise PermissionError("número não cadastrado")
+    return c
+
+
+RECUSA = ("Oi! Este número é o robô de reels do CW Studios e só atende o time. Peça para a gestão ligar o seu WhatsApp "
+          "na Central (Gestão › Pessoas).")
+
+
+def cmd_entrar(_a):
+    token = getpass.getpass("Token do editor Robô WhatsApp (cw_...): ").strip()
+    if not token.startswith("cw_"):
+        return saida(ok=False, erro="o token começa com cw_")
+    gravar(CONFIG, {"token": token})
+    try:
+        rpc("cw_wa_status")
+    except central.ErroCentral as e:
+        CONFIG.unlink(missing_ok=True)
+        return saida(ok=False, erro="a central recusou o token: {}".format(e))
+    return saida(ok=True, texto="Robô do WhatsApp ligado à central.")
+
+
+def cmd_receber(a):
+    numero = numero_de(a.place, a.numero)
+    try:
+        c = contato(numero)
+    except PermissionError:
+        return saida(ok=False, recusado=True, texto=RECUSA)
+    est = ler(ESTADO, {})
+    r = est.setdefault("rascunhos", {}).get(numero) or {"dir": str(RASCUNHOS / numero / time.strftime("%Y%m%d-%H%M%S")), "arquivos": []}
+    pasta = Path(r["dir"])
+    pasta.mkdir(parents=True, exist_ok=True)
+    novos = []
+    for f in a.arquivo:
+        f = Path(f)
+        if not f.is_file():
+            return saida(ok=False, erro="arquivo não encontrado: {}".format(f.name))
+        destino = pasta / "{:02d}_{}".format(len(r["arquivos"]) + len(novos) + 1, nome_seguro(f.name, 80) or "arquivo")
+        shutil.copy2(f, destino)
+        novos.append(destino.name)
+    r["arquivos"] += novos
+    r.update(place=a.place, nome=c["nome"], ultimo=time.time(), titulo=a.titulo or r.get("titulo"))
+    est["rascunhos"][numero] = r
+    gravar(ESTADO, est)
+    return saida(ok=True, nome=c["nome"], arquivos=r["arquivos"],
+                 texto="Recebi, {}! ({} arquivo{}). Se tiver mais (a tela do sistema, prints), mande agora. Responda *pronto* para "
+                       "começar; se não chegar mais nada, começo sozinho em 5 minutos.".format(c["nome"].split()[0], len(r["arquivos"]),
+                                                                                         "s" if len(r["arquivos"]) > 1 else ""))
+
+
+def _enviar(est, numero):
+    r = est["rascunhos"][numero]
+    pasta = Path(r["dir"])
+    if not pasta.is_dir() or not any(pasta.iterdir()):
+        est["rascunhos"].pop(numero, None)
+        raise RuntimeError("não há arquivos guardados para enviar")
+    nome = "WA {} {}".format(datetime.now().strftime("%Y-%m-%d %Hh%M"), nome_seguro(r.get("nome"), 30))
+    if r.get("titulo"):
+        nome += " - " + nome_seguro(r["titulo"])
+    rel = "{}/{}".format(ENTRADA_REL, nome)
+    destino = raiz_drive() / rel
+    if destino.exists():
+        raise RuntimeError("já existe a pasta {}".format(nome))
+    rpc("cw_wa_registrar", p_numero=numero, p_pasta=rel)   # registra antes: a esteira pode achar a pasta logo
+    tmp = raiz_drive() / COPIANDO_REL / nome   # copia fora da entrada e move pronta: a esteira nunca vê a pasta pela metade
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(tmp, ignore_errors=True)
+    shutil.copytree(pasta, tmp)
+    os.replace(tmp, destino)
+    shutil.rmtree(pasta, ignore_errors=True)
+    est["rascunhos"].pop(numero, None)
+    est.setdefault("pedidos", {})[rel] = {"numero": numero, "place": r["place"], "nome": r.get("nome"), "titulo": r.get("titulo"),
+                                         "criado": time.time()}
+    return nome
+
+
+def cmd_enviar(a):
+    numero = numero_de(a.place, a.numero)
+    est = ler(ESTADO, {})
+    if numero not in est.get("rascunhos", {}):
+        return saida(ok=False, erro="sem arquivos", texto="Não tenho nenhum vídeo seu esperando. Mande o vídeo do reel aqui.")
+    try:
+        nome = _enviar(est, numero)
+    finally:
+        gravar(ESTADO, est)
+    return saida(ok=True, pasta=nome, texto="Começando! O FabI.Ano vai editar e eu te mando a prévia aqui para você aprovar.")
+
+
+def _video_leve(origem, destino):
+    dur = None
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(origem)],
+                           capture_output=True, text=True, timeout=120)
+        dur = float(r.stdout.strip())
+    except (ValueError, subprocess.TimeoutExpired):
+        pass
+    kbps = int(min(1500, max(250, (MAX_WA * 8 / 1000) / max(dur or 90, 1) * 0.85 - 64)))
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(origem), "-vf", "scale=540:-2", "-c:v", "libx264", "-preset", "veryfast",
+                    "-b:v", "{}k".format(kbps), "-maxrate", "{}k".format(kbps), "-bufsize", "{}k".format(2 * kbps), "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart", str(destino)], check=True, timeout=900)
+    if destino.stat().st_size > MAX_WA:
+        raise RuntimeError("a prévia leve passou de 15 MB")
+    return destino
+
+
+def cmd_pendentes(a):
+    est = ler(ESTADO, {})
+    acoes, erros = [], []
+    for numero, r in list(est.get("rascunhos", {}).items()):   # quem mandou e não disse "pronto": começa sozinho
+        if time.time() - float(r.get("ultimo") or 0) >= a.espera:
+            try:
+                _enviar(est, numero)
+                acoes.append({"place": r["place"], "chave": "inicio:" + r["dir"],
+                              "texto": "Começando o seu reel! Eu te mando a prévia aqui para você aprovar."})
+            except Exception as e:
+                erros.append("rascunho de {}: {}".format(numero, e))
+    gravar(ESTADO, est)
+    try:
+        status = rpc("cw_wa_status") or []
+    except central.ErroCentral as e:
+        return saida(ok=False, erro=str(e), acoes=acoes)
+    avisados = est.get("avisados", {})
+    raiz = None
+    for p in status:
+        local = est.get("pedidos", {}).get(p["pasta"]) or {}
+        place = local.get("place") or "{}@s.whatsapp.net".format(p["numero"])
+        ep = p.get("episodio") or {}
+        if ep.get("estado") == "erro":
+            ch = "erro-ep:{}".format(ep.get("id"))
+            if ch not in avisados:
+                acoes.append({"place": place, "chave": ch, "texto": "Não consegui preparar o seu vídeo: {}. A gestão já vê isso na Central.".format(
+                    (ep.get("erro") or "erro sem detalhe")[:200])})
+        for c in p.get("cortes") or []:
+            if c["estado"] == "previa" and c.get("final_drive"):
+                ch = "previa:{}:{}".format(c["id"], c.get("atualizado"))
+                if ch in avisados:
+                    continue
+                try:
+                    raiz = raiz or raiz_drive()
+                    final = raiz / c["final_drive"]
+                    if not final.is_file():
+                        continue   # o Drive deste Mac ainda não baixou: tenta na próxima volta
+                    Path(a.saida).mkdir(parents=True, exist_ok=True)
+                    leve = _video_leve(final, Path(a.saida) / "previa-{}.mp4".format(c["id"]))
+                except Exception as e:
+                    erros.append("prévia do reel {}: {}".format(c["id"], e))
+                    continue
+                ajuste = " (com o ajuste que você pediu)" if c.get("ajuste") else ""
+                acoes.append({"place": place, "chave": ch, "arquivo": str(leve), "corte": c["id"],
+                              "texto": "Seu reel ficou pronto{}! 🎬\nResponda *aprovado* para mandar para a Publicação, ou diga o que mudar "
+                                       "(pode ser texto ou áudio, com o momento, ex.: \"no 0:12 tira a pílula\").".format(ajuste)})
+            elif c["estado"] in ("erro", "reprovado") and c.get("erro") and not str(c.get("erro")).startswith("↻"):
+                ch = "erro:{}:{}".format(c["id"], c.get("atualizado"))
+                if ch not in avisados:
+                    acoes.append({"place": place, "chave": ch, "texto": "O FabI.Ano não conseguiu terminar o seu reel: {}. A gestão já vê isso na Central.".format(
+                        str(c["erro"])[:200])})
+    return saida(ok=True, acoes=acoes, erros=erros)
+
+
+def cmd_avisado(a):
+    est = ler(ESTADO, {})
+    av = est.setdefault("avisados", {})
+    for ch in a.chave:
+        av[ch] = time.time()
+    est["avisados"] = {k: v for k, v in av.items() if time.time() - v < 60 * 86400}   # 60 dias
+    gravar(ESTADO, est)
+    return saida(ok=True)
+
+
+def _meus(numero):
+    return [p for p in rpc("cw_wa_status") or [] if p["numero"] == numero]
+
+
+def cmd_decidir(a):
+    numero = numero_de(a.place, a.numero)
+    if not a.aprovar and not (a.ajuste or "").strip():
+        return saida(ok=False, erro="diga --aprovar ou --ajuste")
+    corte = a.corte
+    if not corte:
+        esperando = [c for p in _meus(numero) for c in p.get("cortes") or [] if c["estado"] == "previa"]
+        if not esperando:
+            return saida(ok=False, erro="nenhum reel esperando", texto="Não tenho nenhum reel seu esperando aprovação agora.")
+        if len(esperando) > 1:
+            return saida(ok=False, erro="mais de um", opcoes=[c["id"] for c in esperando],
+                         texto="Você tem {} reels esperando aprovação. Responda citando a prévia (responder a mensagem dela) para eu saber qual.".format(len(esperando)))
+        corte = esperando[0]["id"]
+    try:
+        rpc("cw_wa_decidir", p_corte=int(corte), p_numero=numero, p_aprovar=bool(a.aprovar), p_nota=None if a.aprovar else a.ajuste.strip())
+    except central.ErroCentral as e:
+        return saida(ok=False, erro=str(e), texto="Não deu: {}.".format(e))
+    return saida(ok=True, corte=int(corte), texto="Aprovado! ✅ Vai para a Publicação." if a.aprovar else
+                 "Anotado! O FabI.Ano vai refazer só isso e eu te mando a nova prévia aqui.")
+
+
+def cmd_estado(a):
+    numero = numero_de(a.place, a.numero)
+    est = ler(ESTADO, {})
+    linhas = []
+    if numero in est.get("rascunhos", {}):
+        linhas.append("Tenho {} arquivo(s) seu(s) esperando você dizer *pronto*.".format(len(est["rascunhos"][numero]["arquivos"])))
+    NOMES = {"na_fila": "na fila", "produzindo": "editando", "previa": "esperando sua aprovação", "aprovado": "aprovado",
+             "entregue": "entregue na Publicação", "erro": "com erro", "reprovado": "não saiu", "pausado": "pausado"}
+    for p in _meus(numero)[-5:]:
+        nome = p["pasta"].rsplit("/", 1)[-1]
+        cs = p.get("cortes") or []
+        situ = ", ".join(NOMES.get(c["estado"], c["estado"]) + (" ({})".format(c["etapa"]) if c["estado"] == "produzindo" and c.get("etapa") else "")
+                         for c in cs) or (p.get("episodio") or {}).get("estado") or "chegando no servidor"
+        linhas.append("• {}: {}".format(nome, situ))
+    return saida(ok=True, texto="\n".join(linhas) or "Não achei nenhum reel seu nos últimos 30 dias.")
+
+
+def cmd_ouvir(a):
+    import base64
+    import tempfile
+    import ferramentas_mcp
+    with tempfile.TemporaryDirectory() as td:
+        mp3 = Path(td) / "audio.mp3"
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(a.arquivo), "-t", "300", "-ac", "1", "-ar", "16000", "-b:a", "32k", str(mp3)],
+                       check=True, timeout=120)
+        r = ferramentas_mcp.chamar({"acao": "transcrever", "ferramenta": "groq", "modelo": "whisper-large-v3", "nome": mp3.name, "idioma": "pt",
+                                    "audio_b64": base64.b64encode(mp3.read_bytes()).decode(), "trabalho": "whatsapp"}, timeout=180)
+    if r.get("erro"):
+        return saida(ok=False, erro=str(r["erro"]), texto="Não consegui ouvir o áudio. Pode escrever o que mudar?")
+    texto = " ".join((sg.get("texto") or "").strip() for sg in r.get("segmentos") or []).strip() or " ".join(
+        (w.get("p") or "").strip() for w in r.get("palavras") or []).strip()
+    return saida(ok=bool(texto), transcricao=texto, **({} if texto else {"texto": "O áudio veio sem fala. Pode escrever o que mudar?"}))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Reels pelo WhatsApp (agente FabI.Ano WhatsApp)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("entrar")
+    for nome in ("receber", "enviar", "decidir", "estado"):
+        p = sub.add_parser(nome)
+        p.add_argument("--place", required=True)
+        p.add_argument("--numero")
+        if nome == "receber":
+            p.add_argument("--arquivo", action="append", required=True)
+            p.add_argument("--titulo")
+        if nome == "decidir":
+            p.add_argument("--aprovar", action="store_true")
+            p.add_argument("--ajuste")
+            p.add_argument("--corte", type=int)
+    p = sub.add_parser("pendentes")
+    p.add_argument("--saida", required=True)
+    p.add_argument("--espera", type=int, default=300)
+    p = sub.add_parser("ouvir")
+    p.add_argument("--arquivo", required=True)
+    p = sub.add_parser("avisado")
+    p.add_argument("--chave", action="append", required=True)
+    a = ap.parse_args()
+    try:
+        return {"entrar": cmd_entrar, "receber": cmd_receber, "enviar": cmd_enviar, "pendentes": cmd_pendentes, "avisado": cmd_avisado,
+                "decidir": cmd_decidir, "estado": cmd_estado, "ouvir": cmd_ouvir}[a.cmd](a)
+    except (central.ErroCentral, RuntimeError, ValueError, OSError, subprocess.SubprocessError) as e:
+        return saida(ok=False, erro=str(e))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
