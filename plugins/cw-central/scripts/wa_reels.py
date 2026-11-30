@@ -88,6 +88,25 @@ def numero_de(place, numero=None):
     return n
 
 
+def variantes(n):
+    """Celular brasileiro aparece com e sem o 9 extra: o WhatsApp identifica 558597345896, a gestão cadastra 5585997345896."""
+    if n.startswith("55") and len(n) == 12:
+        return [n, n[:4] + "9" + n[4:]]
+    if n.startswith("55") and len(n) == 13 and n[4] == "9":
+        return [n, n[:4] + n[5:]]
+    return [n]
+
+
+def resolver(place, numero=None):
+    """(número como está na central, contato) desta conversa; contato None = número sem editor."""
+    n = numero_de(place, numero)
+    for v in variantes(n):
+        c = rpc("cw_wa_contato", p_numero=v)
+        if c:
+            return v, c
+    return n, None
+
+
 def raiz_drive():
     """Raiz do drive compartilhado neste Mac (a pasta que tem "CW Cast - Cortes")."""
     if os.environ.get("CW_WA_DRIVE"):
@@ -129,10 +148,8 @@ def cmd_entrar(_a):
 
 
 def cmd_receber(a):
-    numero = numero_de(a.place, a.numero)
-    try:
-        c = contato(numero)
-    except PermissionError:
+    numero, c = resolver(a.place, a.numero)
+    if not c:
         return saida(ok=False, recusado=True, texto=RECUSA)
     est = ler(ESTADO, {})
     r = est.setdefault("rascunhos", {}).get(numero) or {"dir": str(RASCUNHOS / numero / time.strftime("%Y%m%d-%H%M%S")), "arquivos": []}
@@ -183,8 +200,8 @@ def _enviar(est, numero):
 
 
 def cmd_enviar(a):
-    numero = numero_de(a.place, a.numero)
     est = ler(ESTADO, {})
+    numero = next((v for v in variantes(numero_de(a.place, a.numero)) if v in est.get("rascunhos", {})), numero_de(a.place, a.numero))
     if numero not in est.get("rascunhos", {}):
         return saida(ok=False, erro="sem arquivos", texto="Não tenho nenhum vídeo seu esperando. Mande o vídeo do reel aqui.")
     try:
@@ -280,7 +297,7 @@ def _meus(numero):
 
 
 def cmd_decidir(a):
-    numero = numero_de(a.place, a.numero)
+    numero, _c = resolver(a.place, a.numero)
     if not a.aprovar and not (a.ajuste or "").strip():
         return saida(ok=False, erro="diga --aprovar ou --ajuste")
     corte = a.corte
@@ -300,8 +317,14 @@ def cmd_decidir(a):
                  "Anotado! O FabI.Ano vai refazer só isso e eu te mando a nova prévia aqui.")
 
 
+def etapa_legivel(etapa):
+    """A etapa da esteira às vezes é o comando que o Claude está rodando (caminhos do servidor): no WhatsApp só vai texto de gente."""
+    e = (etapa or "").strip()
+    return bool(e) and len(e) <= 80 and not re.search(r"[/;=$\\{}]|\b(cd|python3?|ffmpeg|bash|sh)\b", e)
+
+
 def cmd_estado(a):
-    numero = numero_de(a.place, a.numero)
+    numero, _c = resolver(a.place, a.numero)
     est = ler(ESTADO, {})
     linhas = []
     if numero in est.get("rascunhos", {}):
@@ -311,7 +334,7 @@ def cmd_estado(a):
     for p in _meus(numero)[-5:]:
         nome = p["pasta"].rsplit("/", 1)[-1]
         cs = p.get("cortes") or []
-        situ = ", ".join(NOMES.get(c["estado"], c["estado"]) + (" ({})".format(c["etapa"]) if c["estado"] == "produzindo" and c.get("etapa") else "")
+        situ = ", ".join(NOMES.get(c["estado"], c["estado"]) + (" ({})".format(c["etapa"]) if c["estado"] == "produzindo" and etapa_legivel(c.get("etapa")) else "")
                          for c in cs) or (p.get("episodio") or {}).get("estado") or "chegando no servidor"
         linhas.append("• {}: {}".format(nome, situ))
     return saida(ok=True, texto="\n".join(linhas) or "Não achei nenhum reel seu nos últimos 30 dias.")
