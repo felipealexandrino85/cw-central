@@ -254,6 +254,130 @@ def conferir(final, pasta, bruto=None):
             "bruto": b.name if b else None, "bruto_tam": b.stat().st_size if b else None}
 
 
+# ───────────────────────────── pedido item por item (o que a pessoa pediu foi feito? com prova, não com "acho que sim")
+ITENS = [   # (tipo, regex do pedido); a ordem importa: o primeiro que casar decide
+    ("menos_zoom", r"(menos|tira\w*|sem|excesso de|exagero de)\s+(o\s+)?zoom|zoom (demais|exagerado)|muito zoom"),
+    ("desacelerar", r"c[aâ]mera lenta|desaceler|slow|mais devagar"),
+    ("acelerar", r"aceler|mais r[aá]pido|speed|\b[2-4]\s?x\b"),
+    ("congelar", r"congel|freeze|parar a imagem"),
+    ("transicao", r"transi[cç]|whip|flash"),
+    ("cortar_menos", r"cort(ou|a|ando|ar)\s+(de)?mais|perde\w*\s+conte[uú]do|cortar menos|corta menos|mant(er|enha)\s+(a\s+)?fala|n[aã]o cort"),
+    ("encerramento", r"encerramento|finaliza[cç]|vinheta|final (da marca|padr)|logo no final|fechamento"),
+    ("musica", r"m[uú]sica|trilha|som de fundo|fundo musical"),
+    ("zoom", r"zoom|aproxim|punch"),
+    ("legenda", r"legenda"),
+]
+
+
+def _dialogos(ass):
+    """[(início, fim)] das falas legendadas (legenda.ass)."""
+    out = []
+    try:
+        for ln in Path(ass).read_text(encoding="utf-8").splitlines():
+            m = re.match(r"Dialogue:\s*\d+,(\d+):(\d+):([\d.]+),(\d+):(\d+):([\d.]+),", ln)
+            if m:
+                h1, m1, s1, h2, m2, s2 = m.groups()
+                out.append((int(h1) * 3600 + int(m1) * 60 + float(s1), int(h2) * 3600 + int(m2) * 60 + float(s2)))
+    except OSError:
+        pass
+    return sorted(out)
+
+
+def trilha_nos_silencios(final, ass, total):
+    """volume (LUFS momentâneo, mediana) da trilha nos trechos SEM fala do vídeo (fora das legendas, 0,8 s ou mais).
+    None = não deu para medir (sem trechos sem fala)."""
+    falas = _dialogos(ass)
+    vazios, cur = [], 0.0
+    for a, b in falas:
+        if a - cur >= 0.8:
+            vazios.append((cur + 0.2, a - 0.2))
+        cur = max(cur, b)
+    if total - cur >= 0.8:
+        vazios.append((cur + 0.2, total - 0.2))
+    vazios = [(a, b) for a, b in vazios if b - a >= 0.4][:12]
+    if not vazios:
+        return None
+    vals = []
+    for a, b in vazios:
+        try:
+            r = _ff(["-ss", "{:.2f}".format(a), "-t", "{:.2f}".format(b - a), "-i", str(final), "-vn", "-af", "ebur128", "-f", "null", "-"], timeout=120)
+        except subprocess.TimeoutExpired:
+            continue
+        m = re.findall(r"I:\s*(-?[\d.]+)\s*LUFS", r.stderr)
+        if m and float(m[-1]) > -70:
+            vals.append(float(m[-1]))
+    return round(sorted(vals)[len(vals) // 2], 1) if vals else -70.0
+
+
+def conferir_pedido(itens, pasta, final):
+    """itens = textos do pedido (ajuste ou briefing). Devolve [{item, tipo, status: feito|nao_feito|sem_medida, prova}].
+    Mede contra edicao_aplicada.json, montagem.json, checagem_frases.json, legenda.ass e o próprio vídeo."""
+    pasta = Path(pasta)
+    ler = lambda n: json.loads((pasta / n).read_text(encoding="utf-8")) if (pasta / n).exists() else {}
+    ap, mont, chk = ler("edicao_aplicada.json"), ler("montagem.json"), ler("checagem_frases.json")
+    total = float(ap.get("total") or mont.get("total") or 0)
+    dur = duracao(final) or 0
+    out = []
+    for txt in itens:
+        t = (txt or "").strip()
+        if not t:
+            continue
+        tipo = next((k for k, rx in ITENS if re.search(rx, t, re.I)), None)
+        st, prova = "sem_medida", "não dá para medir este pedido; conferir no vídeo"
+        if tipo == "acelerar":
+            vs = [v for v in ap.get("velocidade") or [] if v.get("fator", 1) > 1.05]
+            st = "feito" if vs else "nao_feito"
+            prova = ("; ".join("{:.1f}–{:.1f}s a {:.3g}x".format(v["t0"], v["t1"], v["fator"]) for v in vs[:4]) if vs else "nenhum trecho acelerado no vídeo")
+        elif tipo == "desacelerar":
+            vs = [v for v in ap.get("velocidade") or [] if v.get("fator", 1) < 0.95]
+            st = "feito" if vs else "nao_feito"
+            prova = ("; ".join("{:.1f}–{:.1f}s a {:.3g}x".format(v["t0"], v["t1"], v["fator"]) for v in vs[:4]) if vs else "nenhum trecho em câmera lenta")
+        elif tipo == "congelar":
+            cs = ap.get("congelar") or []
+            st = "feito" if cs else "nao_feito"
+            prova = ", ".join("{:.1f}s".format(c["t0"]) for c in cs) if cs else "nenhum quadro congelado"
+        elif tipo == "transicao":
+            ts = ap.get("transicoes") or []
+            st = "feito" if ts else "nao_feito"
+            prova = ", ".join("{} em {:.1f}s".format(x.get("estilo"), x["em"]) for x in ts) if ts else "nenhuma transição no plano de edição"
+        elif tipo == "menos_zoom":
+            zm = ap.get("zoom_max")
+            pun = [z for z in ap.get("zoom") or [] if float(z.get("escala", 1)) > 1.12]
+            st = "feito" if (zm is not None and float(zm) <= 1.12 and not pun) else "nao_feito"
+            prova = "teto de zoom {}{}".format(zm if zm is not None else "não definido", ", com punch acima de 1,12" if pun else "")
+        elif tipo == "zoom":
+            zs = ap.get("zoom") or []
+            st = "feito" if zs else "nao_feito"
+            prova = ", ".join("{} {:.1f}–{:.1f}s".format(z.get("modo"), z["de"], z["ate"]) for z in zs[:4]) if zs else "nenhum zoom no plano de edição"
+        elif tipo == "cortar_menos":
+            r = (chk.get("resumo") or {})
+            if r:
+                st = "feito" if (r.get("sumiram", 1) == 0 and r.get("meta_80pct")) else "nao_feito"
+                prova = "{} frase(s) sumiram; o reel tem {:.0f}% da fala útil do bruto".format(r.get("sumiram"), 100 * (r.get("proporcao_duracao") or 0))
+        elif tipo == "encerramento":
+            st = "feito" if (total and dur - total >= 2.0) else "nao_feito"
+            prova = "{:.1f}s de encerramento depois do conteúdo".format(max(dur - total, 0)) if total else "sem a duração do conteúdo"
+        elif tipo == "musica":
+            m = ap.get("musica") or {}
+            nivel = trilha_nos_silencios(final, pasta / "legenda.ass", total or dur)
+            if nivel is None:
+                st, prova = ("feito" if m.get("lufs", -99) >= -32 else "nao_feito"), "trilha a {} LUFS (sem trechos sem fala para ouvir)".format(m.get("lufs"))
+            else:
+                st = "feito" if nivel >= -36 else "nao_feito"
+                prova = "trilha a {:.0f} LUFS nos trechos sem fala (audível a partir de −36)".format(nivel)
+        elif tipo == "legenda":
+            n = len(_dialogos(pasta / "legenda.ass"))
+            st, prova = ("feito", "{} legendas no vídeo (o texto confira na prévia)".format(n)) if n else ("nao_feito", "sem legenda no vídeo")
+        out.append({"item": t[:200], "tipo": tipo or "outro", "status": st, "prova": prova})
+    return out
+
+
+def resumo_pedido(lista):
+    """texto curto ✅/❌/❓ para a prévia e o WhatsApp."""
+    ic = {"feito": "✅", "nao_feito": "❌", "sem_medida": "❓"}
+    return "\n".join("{} {} — {}".format(ic[x["status"]], x["item"], x["prova"]) for x in lista)
+
+
 def main():
     ap = argparse.ArgumentParser(description="Conferência medida do reel (esteira)")
     ap.add_argument("final")

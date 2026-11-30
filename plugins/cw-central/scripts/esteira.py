@@ -5138,6 +5138,8 @@ def nao_saiu(c, motivo, estado="reprovado"):
         erro=(("Tentei {} vezes sozinho. ".format(n) if n > 1 else "") + motivo)[:500])
 
 
+MODELO_REEL = os.environ.get("CW_MODELO_REEL", "opus")   # o reel decide corte, ritmo e efeitos: o modelo mais forte (sonnet com CW_MODELO_REEL=sonnet)
+
 REEL_AREAS = {   # área do ajuste -> chaves do plano do reel (cenas-reel.json do Reels-CW-01) que ela pode mudar
     "legenda": {"legenda"}, "fonte": {"legenda"}, "enfase": {"legenda", "camadas"}, "motion": {"camadas", "cenas"},
     "broll": {"cenas"}, "gancho": {"camadas", "cenas", "legenda"}, "enquadramento": {"zooms", "punch", "dinamica"},
@@ -5254,8 +5256,19 @@ def produzir_reel(item, pasta, passo):
                  receita=rec or "Reel vertical 1080x1920 no padrão Reels-CW-01 da Cardápio Web.")
 
     def chamar(instrucao, resposta=RESPOSTA_REEL, limite=5400):
-        return json_final(claude(PRODUCAO_REEL.format(ajuste=instrucao, **comum) + resposta, pasta, "sonnet", ao_passo=passo,
+        return json_final(claude(PRODUCAO_REEL.format(ajuste=instrucao, **comum) + resposta, pasta, MODELO_REEL, ao_passo=passo,
                                  limite=limite, extra_dirs=dirs, higgs=higgs, higgs_lote=lote["id"]))
+
+    # briefing de quem mandou (WhatsApp: vem nas instruções do lote; Drive: BRIEFING.txt na pasta) = checklist obrigatório
+    briefing = (lote.get("instrucoes") or "").strip()
+    if not briefing and (base / "bruto" / "BRIEFING.txt").is_file():
+        briefing = (base / "bruto" / "BRIEFING.txt").read_text(encoding="utf-8", errors="replace").strip()
+    if re.fullmatch(r"edi[cç][aã]o padr[aã]o do estilo", briefing, re.I):
+        briefing = ""
+    briefing_itens = [x.strip(" -•\t") for x in re.split(r"\n+|;\s*", briefing) if len(x.strip(" -•\t")) >= 3]
+    pedido_bloco = ("\nPEDIDO DE QUEM MANDOU O VÍDEO (cumpra CADA item; no \"motivo\", um ✅ ou ❌ por item, com o tempo no vídeo; "
+                    "item que não deu é ❌ com o porquê, nunca diga que fez o que não fez):\n"
+                    + "\n".join("{}. {}".format(i + 1, x) for i, x in enumerate(briefing_itens)) + "\n") if briefing_itens else ""
 
     def lista(xs, n=12):
         return "\n".join("- " + x for x in xs[:n]) or "- nenhum"
@@ -5290,7 +5303,7 @@ def produzir_reel(item, pasta, passo):
         if mont is None:
             passo("Etapa 1: limpeza de takes e montagem")
             try:
-                ra = chamar(ETAPA_MONTAGEM, RESPOSTA_MONTAGEM, limite=3000)
+                ra = chamar(ETAPA_MONTAGEM + pedido_bloco, RESPOSTA_MONTAGEM, limite=3000)
             except RuntimeError as e:   # sem JSON: segue numa chamada só
                 log("etapa 1 do reel", cid, "sem resposta, seguindo inteiro:", e)
                 ra = {}
@@ -5321,11 +5334,12 @@ def produzir_reel(item, pasta, passo):
             pend = etapas["montagem"].get("graves") or []
             passo("Etapa 2: plano visual e render")
             r = chamar(ETAPA_RESTO.format(montagem=mont, palavras=etapas["montagem"].get("palavras") or "veja na pasta",
-                                          pendente=("\nA conferência ainda vê na montagem (corrija se for real): \n" + lista(pend)) if pend else ""), limite=4800)
+                                          pendente=("\nA conferência ainda vê na montagem (corrija se for real): \n" + lista(pend)) if pend else "") + pedido_bloco,
+                       limite=4800)
     if r is None:   # uma chamada só (ajuste no corte, pedido sem área, ou receita que não separa as etapas)
         r = chamar(("AJUSTE PEDIDO PELO EDITOR (o reel já foi feito e aprovado em todo o resto; parta do que existe na pasta de "
                     "trabalho e mude SÓ estes itens, no trecho dito; o que não está na lista fica IGUAL):\n"
-                    + texto_itens(itens) + "\n" + texto_prints(prints)) if ajuste else "")
+                    + texto_itens(itens) + "\n" + texto_prints(prints)) if ajuste else pedido_bloco)
     final = Path(r.get("final") or "")
     if final and not final.is_absolute():
         final = pasta / final
@@ -5336,13 +5350,17 @@ def produzir_reel(item, pasta, passo):
     if not previa.is_absolute():
         previa = pasta / previa
     qc = conferir_reel(final, pasta, base / "bruto", passo)
-    corrigiu = bool(qc["graves"])
-    if qc["graves"]:   # defeito medido no vídeo: o FabI.Ano corrige uma vez, na mesma pasta, e a conferência mede de novo
-        log("reel", cid, "com defeito na conferência, corrigindo:", "; ".join(qc["graves"])[:400])
-        passo("Conferência achou defeito: corrigindo")
-        r2 = json_final(claude(CORRIGE_REEL.format(cid=cid, final=final, defeitos=lista(qc["graves"]), avisos=lista(qc["avisos"], 8),
+    pedido_itens = [i["pedido"] for i in itens] if ajuste else briefing_itens
+    pedido = conferir_pedido_reel(pedido_itens, pasta, final)
+    faltou = [x for x in pedido if x["status"] == "nao_feito"]
+    corrigiu = bool(qc["graves"] or faltou)
+    if qc["graves"] or faltou:   # defeito medido ou item do pedido não feito: o FabI.Ano corrige uma vez, na mesma pasta, e mede de novo
+        log("reel", cid, "com defeito/pedido faltando, corrigindo:", "; ".join(qc["graves"] + [x["item"] for x in faltou])[:400])
+        passo("Conferência achou defeito ou pedido faltando: corrigindo")
+        defeitos = qc["graves"] + ["PEDIDO NÃO FEITO (medido): {} — {}".format(x["item"], x["prova"]) for x in faltou]
+        r2 = json_final(claude(CORRIGE_REEL.format(cid=cid, final=final, defeitos=lista(defeitos), avisos=lista(qc["avisos"], 8),
                                                    receita=rec or "Reels-CW-01"),
-                               pasta, "sonnet", ao_passo=passo, limite=2700, extra_dirs=dirs, higgs=higgs, higgs_lote=lote["id"]))
+                               pasta, MODELO_REEL, ao_passo=passo, limite=2700, extra_dirs=dirs, higgs=higgs, higgs_lote=lote["id"]))
         novo = Path(r2.get("final") or final)
         novo = novo if novo.is_absolute() else pasta / novo
         if novo.is_file():
@@ -5352,13 +5370,26 @@ def produzir_reel(item, pasta, passo):
             r["legenda_post"] = r2.get("legenda_post") or r.get("legenda_post")
             r["aprovado"], r["motivo"] = r2.get("aprovado", r.get("aprovado")), r2.get("motivo") or r.get("motivo")
         qc = conferir_reel(final, pasta, base / "bruto", passo)
-    if ajuste:
-        registrar_conferencia(c, conferir_ajuste(c, final, pasta, prints, passo), cid)
+        pedido = conferir_pedido_reel(pedido_itens, pasta, final)
+    resumo_ped = ""
+    if pedido:
+        import qc_reel
+        resumo_ped = qc_reel.resumo_pedido(pedido)
+    if ajuste:   # "atendido" só se nenhum item medido ficou sem fazer (antes valia o olho nos quadros, que não ouve a trilha)
+        r_conf = conferir_ajuste(c, final, pasta, prints, passo)
+        nao = [x for x in pedido if x["status"] == "nao_feito"]
+        if nao:
+            r_conf["atendido"] = False
+        r_conf["motivo"] = ("Pedido item por item:\n" + resumo_ped + "\n" if resumo_ped else "") + (r_conf.get("motivo") or "")
+        registrar_conferencia(c, r_conf, cid)
     enviar_folha(c, pasta, qc, modo=modo, corrigiu=corrigiu, desfeito=desfeito, tempo_s=round(time.time() - inicio),
-                 montagem=(etapas.get("montagem") or {}).get("graves"))
+                 montagem=(etapas.get("montagem") or {}).get("graves"), checklist=pedido)
     # o vídeo existe: vai para a prévia mesmo com avisos da conferência automática (quem decide é uma pessoa); defeito medido
     # que sobrou chega marcado "DEFEITO NA CONFERÊNCIA" e não vai sozinho para a Publicação
     avisos = ([] if r.get("aprovado") else [r.get("motivo") or "a conferência automática apontou problemas"]) + qc["avisos"][:3]
+    nao_feitos = [x for x in pedido if x["status"] == "nao_feito"]
+    if nao_feitos and not ajuste:   # pedido do briefing que não saiu: aviso na prévia (no ajuste ele vai na conferência do pedido)
+        avisos = ["PEDIDO NÃO FEITO: " + " | ".join(x["item"][:60] for x in nao_feitos[:3])] + avisos
     entregar_previa(c, final, previa if previa.is_file() else final, cid, r.get("legenda_post"), pasta,
                     aviso="; ".join(avisos) or None, graves=qc["graves"], reel=True)
 
@@ -5395,6 +5426,18 @@ Depois renderize de novo (rascunho primeiro; final na qualidade da receita UMA v
 no bruto), diga qual e por quê no "motivo".
 Responda APENAS com JSON: {{"aprovado": true|false, "motivo": "uma linha", "legenda_post": "legenda curta para o post",
 "final": "caminho do vídeo final", "previa": "caminho de uma prévia leve (pode ser o próprio final)"}}"""
+
+
+def conferir_pedido_reel(itens, pasta, final):
+    """o pedido (ajuste ou briefing) item por item, com prova medida; se a medição quebrar, o reel segue sem ela."""
+    if not itens:
+        return []
+    try:
+        import qc_reel
+        return qc_reel.conferir_pedido(itens, Path(pasta), Path(final))
+    except Exception as e:
+        log("conferência do pedido não rodou:", e)
+        return []
 
 
 def conferir_montagem_reel(montagem, pasta, bruto):

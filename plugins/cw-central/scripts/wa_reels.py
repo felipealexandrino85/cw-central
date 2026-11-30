@@ -6,7 +6,8 @@ O agente recebe a mensagem no WhatsApp e chama este script; a esteira no servido
   entrar                                    grava o token do editor "Robô WhatsApp" (pergunta sem mostrar; fica só nesta máquina)
   receber  --place P --arquivo F [...] [--titulo T]
                                             guarda os arquivos num rascunho da pessoa (câmera, tela, prints chegam em mensagens separadas)
-  enviar   --place P                        manda o rascunho para "1. ENVIE AQUI/Reels" no Drive e registra o pedido na central
+  briefing --place P --texto T              guarda como a pessoa quer a edição (um item por linha) e devolve o resumo para ela confirmar
+  enviar   --place P                        manda o rascunho (e o briefing) para "1. ENVIE AQUI/Reels" no Drive e registra o pedido
   pendentes --saida DIR [--espera 300]      envia rascunhos parados há --espera s e devolve o que avisar no WhatsApp
                                             (prévia pronta, com o vídeo leve em DIR; erro). Depois de postar: avisado --chave
   avisado  --chave K [...]                  marca o aviso como enviado (não repete)
@@ -163,14 +164,53 @@ def cmd_receber(a):
         destino = pasta / "{:02d}_{}".format(len(r["arquivos"]) + len(novos) + 1, nome_seguro(f.name, 80) or "arquivo")
         shutil.copy2(f, destino)
         novos.append(destino.name)
+    primeiro = not r["arquivos"]
     r["arquivos"] += novos
     r.update(place=a.place, nome=c["nome"], ultimo=time.time(), titulo=a.titulo or r.get("titulo"))
+    if primeiro:
+        r["briefing_pedido"] = time.time()
     est["rascunhos"][numero] = r
     gravar(ESTADO, est)
-    return saida(ok=True, nome=c["nome"], arquivos=r["arquivos"],
-                 texto="Recebi, {}! ({} arquivo{}). Se tiver mais (a tela do sistema, prints), mande agora. Responda *pronto* para "
-                       "começar; se não chegar mais nada, começo sozinho em 5 minutos.".format(c["nome"].split()[0], len(r["arquivos"]),
-                                                                                         "s" if len(r["arquivos"]) > 1 else ""))
+    nome = c["nome"].split()[0]
+    if primeiro and not r.get("briefing"):
+        texto = PERGUNTAS.format(nome=nome)
+    else:
+        texto = "Recebi mais {} arquivo{} ({} no total).{}".format(len(novos), "s" if len(novos) > 1 else "", len(r["arquivos"]),
+                                                                    "" if r.get("briefing") else " Me diga como quer a edição (ou *padrão*).")
+    return saida(ok=True, nome=c["nome"], arquivos=r["arquivos"], texto=texto)
+
+
+PERGUNTAS = ("Recebi, {nome}! 🎬 Antes de editar, me conta como você quer esse reel (em uma mensagem ou áudio, só o que importar):\n"
+             "1. Tema / gancho (a frase que abre)\n"
+             "2. O que cortar e o que manter (ex.: \"não corta as falas\")\n"
+             "3. Legenda (sim/não, algum destaque)\n"
+             "4. Música e clima (animado, sério, divertido…)\n"
+             "5. Algum trecho para acelerar ou câmera lenta (diga o momento)\n"
+             "6. Zoom e efeitos (mais, menos, nenhum)\n"
+             "7. Final: chamada (comente, siga…) e encerramento da marca\n"
+             "8. Duração aproximada\n"
+             "Se tiver mais arquivos (tela do sistema, prints), mande também. Se quiser a edição padrão, responda *padrão*.")
+
+
+def cmd_briefing(a):
+    numero, c = resolver(a.place, a.numero)
+    if not c:
+        return saida(ok=False, recusado=True, texto=RECUSA)
+    est = ler(ESTADO, {})
+    r = est.get("rascunhos", {}).get(numero)
+    if not r:
+        return saida(ok=False, erro="sem rascunho", texto="Não tenho nenhum vídeo seu esperando. Mande o vídeo do reel aqui primeiro.")
+    padrao = re.fullmatch(r"\s*(padr[aã]o|tanto faz|pode ser o padr[aã]o)\s*\.?\s*", a.texto or "", re.I)
+    itens = [] if padrao else [x.strip(" -•*\t") for x in re.split(r"\n+|;\s*", a.texto or "") if len(x.strip(" -•*\t")) >= 3]
+    r["briefing"] = "\n".join(itens) if itens else "edição padrão do estilo"
+    r["briefing_itens"] = itens
+    r["ultimo"] = time.time()
+    est["rascunhos"][numero] = r
+    gravar(ESTADO, est)
+    if not itens:
+        return saida(ok=True, itens=[], texto="Combinado: edição padrão do estilo. Responda *pode* para começar.")
+    return saida(ok=True, itens=itens, texto="Entendi assim:\n" + "\n".join("{}. {}".format(i + 1, x) for i, x in enumerate(itens))
+                 + "\n\nResponda *pode* para começar, ou me corrija o que ficou errado.")
 
 
 def _enviar(est, numero):
@@ -186,7 +226,10 @@ def _enviar(est, numero):
     destino = raiz_drive() / rel
     if destino.exists():
         raise RuntimeError("já existe a pasta {}".format(nome))
-    rpc("cw_wa_registrar", p_numero=numero, p_pasta=rel)   # registra antes: a esteira pode achar a pasta logo
+    briefing = r.get("briefing") or ""
+    rpc("cw_wa_registrar", p_numero=numero, p_pasta=rel, p_briefing=briefing or None)   # registra antes: a esteira pode achar a pasta logo
+    if briefing:   # o pedido vai junto na pasta (a esteira lê também, se a central não tiver)
+        (pasta / "BRIEFING.txt").write_text(briefing + "\n", encoding="utf-8")
     tmp = raiz_drive() / COPIANDO_REL / nome   # copia fora da entrada e move pronta: a esteira nunca vê a pasta pela metade
     tmp.parent.mkdir(parents=True, exist_ok=True)
     shutil.rmtree(tmp, ignore_errors=True)
@@ -232,7 +275,8 @@ def cmd_pendentes(a):
     est = ler(ESTADO, {})
     acoes, erros = [], []
     for numero, r in list(est.get("rascunhos", {}).items()):   # quem mandou e não disse "pronto": começa sozinho
-        if time.time() - float(r.get("ultimo") or 0) >= a.espera:
+        espera = a.espera if r.get("briefing") else max(a.espera, 900)   # sem briefing respondido, espera 15 min antes de ir no padrão
+        if time.time() - float(r.get("ultimo") or 0) >= espera:
             try:
                 _enviar(est, numero)
                 acoes.append({"place": r["place"], "chave": "inicio:" + r["dir"],
@@ -271,9 +315,13 @@ def cmd_pendentes(a):
                     erros.append("prévia do reel {}: {}".format(c["id"], e))
                     continue
                 ajuste = " (com o ajuste que você pediu)" if c.get("ajuste") else ""
+                ck = c.get("checklist") or []
+                ic = {"feito": "✅", "nao_feito": "❌", "sem_medida": "❓"}
+                lista = ("\n" + "\n".join("{} {}".format(ic.get(x.get("status"), "❓"), (x.get("item") or "")[:90]) for x in ck[:10])
+                         + ("\n❓ = confira você no vídeo" if any(x.get("status") == "sem_medida" for x in ck) else "") + "\n") if ck else "\n"
                 acoes.append({"place": place, "chave": ch, "arquivo": str(leve), "corte": c["id"],
-                              "texto": "Seu reel ficou pronto{}! 🎬\nResponda *aprovado* para mandar para a Publicação, ou diga o que mudar "
-                                       "(pode ser texto ou áudio, com o momento, ex.: \"no 0:12 tira a pílula\").".format(ajuste)})
+                              "texto": "Seu reel ficou pronto{}! 🎬{}Responda *aprovado* para mandar para a Publicação, ou diga o que mudar "
+                                       "(pode ser texto ou áudio, com o momento, ex.: \"no 0:12 tira a pílula\").".format(ajuste, lista)})
             elif c["estado"] in ("erro", "reprovado") and c.get("erro") and not str(c.get("erro")).startswith("↻"):
                 ch = "erro:{}:{}".format(c["id"], c.get("atualizado"))
                 if ch not in avisados:
@@ -361,13 +409,15 @@ def main():
     ap = argparse.ArgumentParser(description="Reels pelo WhatsApp (agente FabI.Ano WhatsApp)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("entrar")
-    for nome in ("receber", "enviar", "decidir", "estado"):
+    for nome in ("receber", "enviar", "decidir", "estado", "briefing"):
         p = sub.add_parser(nome)
         p.add_argument("--place", required=True)
         p.add_argument("--numero")
         if nome == "receber":
             p.add_argument("--arquivo", action="append", required=True)
             p.add_argument("--titulo")
+        if nome == "briefing":
+            p.add_argument("--texto", required=True)
         if nome == "decidir":
             p.add_argument("--aprovar", action="store_true")
             p.add_argument("--ajuste")
@@ -382,7 +432,7 @@ def main():
     a = ap.parse_args()
     try:
         return {"entrar": cmd_entrar, "receber": cmd_receber, "enviar": cmd_enviar, "pendentes": cmd_pendentes, "avisado": cmd_avisado,
-                "decidir": cmd_decidir, "estado": cmd_estado, "ouvir": cmd_ouvir}[a.cmd](a)
+                "decidir": cmd_decidir, "estado": cmd_estado, "ouvir": cmd_ouvir, "briefing": cmd_briefing}[a.cmd](a)
     except (central.ErroCentral, RuntimeError, ValueError, OSError, subprocess.SubprocessError) as e:
         return saida(ok=False, erro=str(e))
 
