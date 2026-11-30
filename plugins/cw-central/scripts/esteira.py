@@ -2176,7 +2176,7 @@ def respeitar_editor(work):
     return tirados
 
 
-def conferir_edicoes(work, ops, antes_plan=None):
+def conferir_edicoes(work, ops, antes_plan=None, cenas_antes=None):
     """Confere no plano que virou vídeo cada edição mecânica da Central (medido, não repetido). Devolve (ok, falhas) em texto."""
     work = Path(work)
     try:
@@ -2188,6 +2188,11 @@ def conferir_edicoes(work, ops, antes_plan=None):
     except (OSError, ValueError):
         cenas = []
     antes = antes_plan or {}
+
+    def arquivos(plano, cs):   # (arquivo, início, fim) de cada visual: b-roll do plano e fotos do motion
+        return ([(str(b.get("file")), float(b.get("start") or 0), float(b.get("start") or 0) + float(b.get("dur") or 0)) for b in plano.get("broll") or []]
+                + [(str(c.get("imagem") or c.get("imagens")), float(c.get("t0") or 0), float(c.get("t1") or c.get("t0") or 0)) for c in cs])
+    arqs, arqs_antes = arquivos(pl, cenas), arquivos(antes, cenas_antes or [])
     vis = [(float(b.get("start") or 0), float(b.get("start") or 0) + float(b.get("dur") or 0)) for b in pl.get("broll") or []]
     vis += [(float(c.get("t0") or 0), float(c.get("t1") or c.get("t0") or 0)) for c in cenas]
     ok, falhas = [], []
@@ -2207,6 +2212,13 @@ def conferir_edicoes(work, ops, antes_plan=None):
             (ok if (d < a if float(o.get("delta") or 0) < 0 else d > a) else falhas).append(txt)
         elif t == "palavra":
             (ok if legenda_tem(work, o.get("para")) else falhas).append(txt)
+        elif t in ("momento_trocar", "momento_adicionar") and o.get("t") is not None:   # (1.83.0) antes só a conferência por imagem
+            x = float(o["t"]) + 0.3
+            agora = {f for f, a, b in arqs if a - 0.6 <= x <= b + 0.6}
+            antes_ali = {f for f, a, b in arqs_antes if a - 0.6 <= x <= b + 0.6}
+            (ok if agora and (t == "momento_adicionar" or agora - antes_ali) else falhas).append(txt)
+        elif t == "foto_gancho" and antes:
+            (ok if (pl.get("hook") or {}).get("media") != (antes.get("hook") or {}).get("media") else falhas).append(txt)
     return ok, falhas
 
 
@@ -3140,7 +3152,7 @@ CONFERE_GANCHO = """Abra com Read a imagem {foto} — é a FOTO DO GANCHO de um 
 (ela aparece em tela cheia nos primeiros segundos, junto com a headline).
 Headline: "{headline}"
 Começo da fala: "{fala}"
-Reprove (ok=false) se QUALQUER uma valer:
+{pedido}Reprove (ok=false) se QUALQUER uma valer:
 - não mostra a coisa concreta da headline/fala (se citam iFood, pizza, entregador, cardápio, cozinha, motoboy, a foto mostra ISSO);
 - é foto genérica de banco (aperto de mão, escritório, gráfico, pessoa sorrindo para a câmera) quando a fala cita algo concreto;
 - tem texto legível, logo de outra marca, marca d'água, moldura ou cara de imagem gerada (dedos/rostos deformados);
@@ -3148,7 +3160,7 @@ Reprove (ok=false) se QUALQUER uma valer:
 Responda APENAS com JSON: {{"ok": true|false, "motivo": "uma linha dizendo o que a foto mostra e por que serve ou não"}}"""
 
 
-def conferir_gancho(W, cid, plan):
+def conferir_gancho(W, cid, plan, pedido=""):
     """Problema da foto do gancho (texto) ou None: falta a foto ou ela não combina com a headline/fala (o Claude olha a foto).
     Felipe, 09/11/2026: "trocar a foto do gancho" foi o pedido de ajuste mais repetido da semana (7×), mais "sem foto no início"."""
     try:
@@ -3162,7 +3174,7 @@ def conferir_gancho(W, cid, plan):
     if not g or not g.is_file():
         return "FOTO DO GANCHO: falta (o corte começa sem foto; ponha uma foto que mostre o assunto da headline)"
     cache = W / "work" / cid / "gancho_conferido.json"
-    h = _sha_arq(g)
+    h = _sha_arq(g) + ("|" + pedido if pedido else "")
     try:
         c = json.loads(cache.read_text(encoding="utf-8"))
         if c.get("sha") == h:
@@ -3175,7 +3187,11 @@ def conferir_gancho(W, cid, plan):
     except (OSError, ValueError):
         fala = ""
     try:
-        r = json_final(claude(CONFERE_GANCHO.format(foto=g, headline=(pl.get("headline") or "").replace("|", " "), fala=fala),
+        # (1.83.0) o editor pediu uma foto específica: vale o pedido dele (antes a regra "mostra a coisa concreta" reprovava o
+        # "dono com raiva" pedido e trocava por um cozinheiro genérico, corte 627)
+        ped = ("O EDITOR PEDIU ESTA FOTO: \"{}\". Aprove se a foto mostra o que ele pediu, mesmo que não cite restaurante; "
+               "reprove se não mostrar. As regras de texto legível, logo, marca d'água e rosto confundível continuam valendo.\n".format(pedido)) if pedido else ""
+        r = json_final(claude(CONFERE_GANCHO.format(foto=g, headline=(pl.get("headline") or "").replace("|", " "), fala=fala, pedido=ped),
                               W, "sonnet", limite=300, trabalho="conferir_gancho"))
     except Exception as e:
         log("conferência da foto do gancho do", cid, "não rodou:", e)
@@ -3187,12 +3203,14 @@ def conferir_gancho(W, cid, plan):
     return prob
 
 
-def garantir_broll(W, cid, plan, passo, higgs, lote_id):
+def garantir_broll(W, cid, plan, passo, higgs, lote_id, pedido_gancho=""):
     """Troca (com o Claude) o b-roll repetido ou parado e a foto do gancho que não combina; o b-roll que ainda sobrar sai do
     plano: sem b-roll é melhor que repetido ou foto."""
     for _ in range(2 if (higgs or _bancos()) else 0):   # sem Higgsfield, a troca usa o banco grátis
         probs = problemas_broll(W, cid, plan)
-        pg = conferir_gancho(W, cid, plan)
+        pg = conferir_gancho(W, cid, plan, pedido_gancho)
+        if pg and pedido_gancho:
+            pg += " (o editor pediu: {})".format(pedido_gancho)
         if pg:
             probs.append((None, pg))
         if not probs:
@@ -3981,6 +3999,33 @@ Se a fala daquele trecho não tiver nada que dê para mostrar, deixe sem. Nada r
 NÃO renderize. Responda APENAS com JSON: {{"ok": true, "acrescentadas": n}}"""
 
 
+TROCA_MOTION = """No motion do corte {cid}, o editor pediu para TROCAR a imagem nestes momentos (tempo do vídeo: o que ele quer ver):
+{lista}
+A imagem antiga desses momentos já saiu de {saida}. Acrescente em {saida} (mantenha tudo o que já está lá) UMA cena em cada momento,
+começando no início da palavra mais perto (tempos em {pal}; fala em {fala}), de 2 a 4 s, sem encostar nas cenas vizinhas,
+mostrando EXATAMENTE o que o editor pediu (ele vai conferir):
+  · coisa/marca/lugar/pessoa específica = FOTO: python3 {foto_real} "<nome>" --saida broll/fotos_reais [--pessoa]
+    (licença livre; copie "arquivo", "credito" e "foco")  {{"t0", "t1", "layout": "{layout}", "tipo": "foto", "imagem": "<arquivo>", "credito": "...", "foco": 0.5}}
+    se não houver foto livre: python3 {imagem_web} "<busca curta>" --saida broll/web (logo, loja, produto ou app reconhecível)
+  · cena genérica (motoboy, cozinha, cliente, balcão, dono bravo...) = FILMAGEM REAL (vídeo): {videos}
+    {{"t0", "t1", "layout": "{layout}", "tipo": "video", "imagem": "<o mp4>", "credito": "<crédito>"}}
+Abra cada imagem (Read) antes de usar: tem que mostrar o pedido. Se nada servir, não ponha e diga nas notas. Nada repetido
+(proibidos: {proibidos}). Confira: python3 {motor} {saida} {video} {quadros} --quadros <o meio de cada cena nova> e abra
+{quadros}/folha.jpg. NÃO renderize. Responda APENAS com JSON: {{"ok": true, "trocadas": n, "notas": "uma linha"}}"""
+
+
+def cenas_a_trocar(work, ops):
+    """(1.83.0) "Trocar momento" que cai numa foto do motion (cenas_fluido.json): antes ia para a IA do plano, que só mexe no
+    b-roll, e o ajuste reaproveitava o motion antigo; a foto nunca mudava (cortes 263, 391, 630). Devolve as trocas do motion."""
+    try:
+        cenas = json.loads((Path(work) / "cenas_fluido.json").read_text(encoding="utf-8")).get("cenas") or []
+    except (OSError, ValueError):
+        return []
+    return [{"t": float(o["t"]), "nota": (o.get("nota") or "").strip(), "op": o} for o in ops or []
+            if o.get("tipo") == "momento_trocar" and o.get("t") is not None
+            and any(float(x.get("t0") or 0) - 0.6 <= float(o["t"]) <= float(x.get("t1") or x.get("t0") or 0) + 0.6 for x in cenas)]
+
+
 def _buracos_canal2(cenas, evitar, dur, maximo=16.0):
     """Trechos do corte (depois do gancho e antes dos 2 s finais) com mais de 16 s sem nenhuma imagem do motion (era 12 s até
     09/11/2026: o time tirava momentos de quase todo corte)."""
@@ -4068,7 +4113,7 @@ def _fora_canal2(work):
     return FORA_CANAL2.format(lista=", ".join("{:.1f}–{:.1f} s".format(a, b) for a, b in fora)) if fora else ""
 
 
-def motion_fluido(cid, W, work, final, previa, pasta, passo, lote, plan_hook=0.0, tema="roi", arroba="", reusar=False):
+def motion_fluido(cid, W, work, final, previa, pasta, passo, lote, plan_hook=0.0, tema="roi", arroba="", reusar=False, trocar=None):
     motor = _motor_fluido()
     if not motor or not final.exists() or not (work / "captions.ass").exists():
         return
@@ -4110,7 +4155,17 @@ def motion_fluido(cid, W, work, final, previa, pasta, passo, lote, plan_hook=0.0
         modelo_prompt = PLANO_CANAL2 if tema == "canal2" else PLANO_FLUIDO
         if antigas is not None:   # lista vazia também vale: o time tirou a única foto, não é para planejar de novo
             passo("Motion (mesmas cenas de antes)")
+            if trocar:   # só as fotos que o editor mandou trocar saem e voltam novas; o resto fica igual
+                antigas = [x for x in antigas if not any(float(x.get("t0") or 0) - 0.6 <= t["t"] <= float(x.get("t1") or x.get("t0") or 0) + 0.6 for t in trocar)]
             cenas.write_text(json.dumps(dict(cfg, cenas=antigas), ensure_ascii=False), encoding="utf-8")
+            if trocar:
+                passo("Motion (trocando a imagem pedida)")
+                claude(TROCA_MOTION.format(cid=cid, saida=cenas, pal=work / "palavras_final.json", fala=work / "fala_final.txt",
+                                           lista="\n".join("- {}: {}".format(_mm(t["t"]), t["nota"] or "outra imagem que combine com a fala") for t in trocar),
+                                           layout="full" if tema == "canal2" else "split", foto_real=lib.parent.parent / "scripts" / "foto_real.py",
+                                           imagem_web=lib / "imagem_web.py", videos=videos_banco(), motor=motor, video=sem, quadros=quadros,
+                                           proibidos=", ".join(nomes_broll_proibidos(W, cid)) or "nenhum"),
+                       W, "sonnet", ao_passo=passo, limite=900, higgs=higgs, higgs_lote=lote["id"])
         else:
             passo("Motion (planejando as cenas)")
         if antigas is None: claude(modelo_prompt.format(cid=cid, pal=work / "palavras_final.json", fala=work / "fala_final.txt", video=sem, dur=dur,
@@ -4310,9 +4365,14 @@ def produzir_timeu(c, lote, ep, W, pasta, passo, higgs, janelas="", estilo=None)
     rec =receita(estilo, "CORTE") if (estilo or {}).get("receita") else ""
     instrucoes = ("INSTRUÇÕES DA VERSÃO DO ESTILO (valem acima das regras gerais acima):\n" + cortar_receita(rec, 30000) + "\n") if rec else ""
     edicoes_ia = None
+    trocas_motion = cenas_a_trocar(work, c.get("edicoes")) if trava else []   # foto do motion: troca no motion, não no plano
+    pedido_gancho = "; ".join(o["nota"].strip() for o in c.get("edicoes") or [] if o.get("tipo") == "foto_gancho" and (o.get("nota") or "").strip())
     if trava and c.get("edicoes"):   # edição direta da Central: o que é mecânico vai direto no plano, sem IA
         passo("Edição direta: " + ", ".join(sorted(trava.areas)))
-        feitas, edicoes_ia = aplicar_edicoes_diretas(W, cid, plan, work / "transcript.json", c["edicoes"], ep["id"])
+        no_motion = [t["op"] for t in trocas_motion]
+        feitas, edicoes_ia = aplicar_edicoes_diretas(W, cid, plan, work / "transcript.json", [o for o in c["edicoes"] if o not in no_motion], ep["id"])
+        if trocas_motion:
+            log("edição direta do", cid + ":", len(trocas_motion), "troca(s) de foto do motion")
         log("edição direta do", cid + ":", len(feitas), "aplicada(s) sem IA,", len(edicoes_ia), "com IA")
     if trava and c.get("edicoes") and not edicoes_ia:
         trava.aplicar()
@@ -4352,7 +4412,7 @@ def produzir_timeu(c, lote, ep, W, pasta, passo, higgs, janelas="", estilo=None)
         if trava:
             trava.aplicar()
         if not trava or trava.livres is None or "broll" in trava.areas or "gancho" in trava.areas:
-            garantir_broll(W, cid, plan, passo, higgs, lote["id"])   # no Canal 2 o plano não tem b-roll: confere a foto do gancho
+            garantir_broll(W, cid, plan, passo, higgs, lote["id"], pedido_gancho)   # no Canal 2 o plano não tem b-roll: confere a foto do gancho
         tirados = respeitar_editor(work)   # o que o editor tirou na Central não volta por etapa automática
         if tirados:
             log("decisão do editor no", cid + ": tirado de novo", ", ".join(tirados))
@@ -4466,7 +4526,7 @@ def produzir_timeu(c, lote, ep, W, pasta, passo, higgs, janelas="", estilo=None)
         hook_dur = 0.0
     def motion():
         if formato_02(estilo):   # Padrão #02: fotos reais, transições com desfoque e SFX (formato ROI Hunters, 24/10/2026)
-            motion_fluido(cid, W, work, final, previa, pasta, passo, lote, hook_dur, reusar=bool(trava and trava.reaproveitar_motion()))
+            motion_fluido(cid, W, work, final, previa, pasta, passo, lote, hook_dur, reusar=bool(trava and trava.reaproveitar_motion()), trocar=trocas_motion)
         elif glautin_editorial(estilo):   # Glautin no modelo Editorial: desenhado por cima do corte sem legenda
             motion_glautin(cid, W, work, final, previa, pasta, passo, c, ep, reusar=bool(trava and trava.reaproveitar_motion()))
         elif glautin_cinema(estilo):   # Glautin (padrão desde 17/11): cinema escuro desenhado por cima do corte sem legenda
@@ -4475,7 +4535,7 @@ def produzir_timeu(c, lote, ep, W, pasta, passo, higgs, janelas="", estilo=None)
             motion_timeu(cid, W, work, final, previa, pasta, passo, so_telas=True)
         elif formato_canal2(estilo):   # segundo canal: edição básica com frases animadas e imagens da internet/Higgsfield
             motion_fluido(cid, W, work, final, previa, pasta, passo, lote, hook_dur, tema="canal2", arroba=arroba_do_estilo(estilo),
-                          reusar=bool(trava and trava.reaproveitar_motion()))
+                          reusar=bool(trava and trava.reaproveitar_motion()), trocar=trocas_motion)
 
     def limpar_final():   # flash branco de 1–3 quadros nas transições: o time lia como "bug de frame na transição" (cortes 69 e 78)
         import qc_video
@@ -4510,8 +4570,9 @@ def produzir_timeu(c, lote, ep, W, pasta, passo, higgs, janelas="", estilo=None)
     falhou_leg = [o for o in (c.get("edicoes") or []) if o.get("tipo") == "palavra" and final.exists()
                   and (not legenda_tem(work, o.get("para")) or (_sem_pont(o.get("de")) not in _sem_pont(o.get("para")) and legenda_tem(work, o.get("de"))))]
     mec_ok, mec_falhas = conferir_edicoes(work, [o for o in c.get("edicoes") or [] if o.get("tipo") != "palavra"
-                                                 and (o not in (edicoes_ia or []) or o.get("tipo") == "momento_remover")],
-                                          trava.antes["plan.json"] if trava else None) if c.get("edicoes") else ([], [])
+                                                 and (o not in (edicoes_ia or []) or o.get("tipo") in ("momento_remover", "momento_trocar", "momento_adicionar", "foto_gancho"))],
+                                          trava.antes["plan.json"] if trava else None,
+                                          ((trava.antes.get("cenas_fluido.json") or {}).get("cenas") if trava else None)) if c.get("edicoes") else ([], [])
     if mec_falhas:
         log("edição direta do", cid, "não ficou no vídeo:", "; ".join(mec_falhas))
     fechar_conferencia = None
