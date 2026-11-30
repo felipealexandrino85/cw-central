@@ -4705,6 +4705,17 @@ def produzir_timeu(c, lote, ep, W, pasta, passo, higgs, janelas="", estilo=None)
             if previa.exists():
                 subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(final), "-vf", "scale=720:-2", "-c:v", "libx264", "-crf", "26",
                                 "-preset", "veryfast", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(previa)], timeout=1200)
+    if trava and c.get("edicoes"):   # (1.84.1) troca de b-roll que não achou vídeo novo (banco já usado, Higgsfield recusou): a imagem pedida entra pelo motion
+        try:
+            vis_ = [(float(b.get("start") or 0), float(b.get("start") or 0) + float(b.get("dur") or 0)) for b in json.loads(plan.read_text(encoding="utf-8")).get("broll") or []]
+            ja = {round(t["t"], 1) for t in trocas_motion}
+            for o in c["edicoes"]:
+                if (o.get("tipo") in ("momento_trocar", "momento_adicionar") and o.get("t") is not None and round(float(o["t"]), 1) not in ja
+                        and not any(a_ - 0.6 <= float(o["t"]) + 0.3 <= b_ + 0.6 for a_, b_ in vis_)):
+                    trocas_motion.append({"t": float(o["t"]), "nota": (o.get("nota") or "").strip(), "op": o})
+                    log("edição direta do", cid + ": b-roll de", _mm(float(o["t"])), "ficou vazio, a imagem entra pelo motion")
+        except (OSError, ValueError) as e:
+            log("reserva do motion no", cid, ":", e)
     motion()
     limpar_final()
     def meios_broll():   # a conferência olha o meio de cada b-roll e cada momento citado no pedido (0:12, 0:18–0:29)
