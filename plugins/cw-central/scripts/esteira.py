@@ -5358,9 +5358,20 @@ def produzir_reel(item, pasta, passo):
         log("reel", cid, "com defeito/pedido faltando, corrigindo:", "; ".join(qc["graves"] + [x["item"] for x in faltou])[:400])
         passo("Conferência achou defeito ou pedido faltando: corrigindo")
         defeitos = qc["graves"] + ["PEDIDO NÃO FEITO (medido): {} — {}".format(x["item"], x["prova"]) for x in faltou]
-        r2 = json_final(claude(CORRIGE_REEL.format(cid=cid, final=final, defeitos=lista(defeitos), avisos=lista(qc["avisos"], 8),
-                                                   receita=rec or "Reels-CW-01"),
-                               pasta, MODELO_REEL, ao_passo=passo, limite=2700, extra_dirs=dirs, higgs=higgs, higgs_lote=lote["id"]))
+        guardado = pasta / "_antes_da_correcao.mp4"   # o vídeo pronto não se perde se a correção falhar ou estourar o tempo
+        try:
+            shutil.copyfile(final, guardado)
+        except OSError:
+            guardado = None
+        try:
+            r2 = json_final(claude(CORRIGE_REEL.format(cid=cid, final=final, defeitos=lista(defeitos), avisos=lista(qc["avisos"], 8),
+                                                       receita=rec or "Reels-CW-01"),
+                                   pasta, MODELO_REEL, ao_passo=passo, limite=2700, extra_dirs=dirs, higgs=higgs, higgs_lote=lote["id"]))
+        except Exception as e:   # (1.80.1) antes o corte inteiro falhava e voltava para a fila do zero (r130907: 45 min perdidos)
+            log("correção do reel", cid, "não terminou, segue com o vídeo de antes:", str(e)[:200])
+            if guardado and guardado.is_file():
+                shutil.copyfile(guardado, final)
+            r2 = {"aprovado": False, "motivo": "a correção automática não terminou ({}); vai o vídeo de antes, com os defeitos marcados".format(str(e)[:80])}
         novo = Path(r2.get("final") or final)
         novo = novo if novo.is_absolute() else pasta / novo
         if novo.is_file():
