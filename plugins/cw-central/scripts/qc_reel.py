@@ -77,6 +77,43 @@ def medir_imagem(arq, dur):
     return graves, avisos
 
 
+def vinheta_cw():
+    lib = Path(os.environ.get("CW_BIBLIOTECA") or Path(os.environ.get("CW_DRIVE") or Path.home() / "Drive") / "CW Cast - Cortes" / "3. BIBLIOTECA" / "Cardápio Web")
+    v = lib / "2. Logos e vinhetas" / "vinheta - finalizacao cw.mp4"
+    return v if v.is_file() else None
+
+
+def _quadro(arq, t):
+    """Quadro em cinza 36x64 no segundo t (lista de 2304 valores) ou None."""
+    try:
+        r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", "{:.3f}".format(max(t, 0)), "-i", str(arq), "-frames:v", "1",
+                            "-vf", "scale=36:64,format=gray", "-f", "rawvideo", "-"], capture_output=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return None
+    return list(r.stdout) if len(r.stdout) == 36 * 64 else None
+
+
+def medir_final(arq, dur):
+    """(1.87.0) O fim do reel tem de ser só a vinheta da Cardápio Web (Felipe, 01/12/2026: "um take do vídeo apareceu no lugar da
+    transição final"). Compara 4 quadros do fim do reel com os mesmos pontos da vinheta; diferença média alta = take no lugar."""
+    v = vinheta_cw()
+    dv = duracao(v) if v else None
+    if not v or not dv or not dur or dur < dv + 1:
+        return [], ([] if v else ["final: não achei a vinheta da Cardápio Web na biblioteca para comparar"])
+    difs = []
+    for frac in (0.15, 0.4, 0.65, 0.9):
+        a, b = _quadro(arq, dur - dv + frac * dv), _quadro(v, frac * dv)
+        if a and b:
+            difs.append(sum(abs(x - y) for x, y in zip(a, b)) / len(a))
+    if len(difs) < 3:
+        return [], ["final: não consegui ler os quadros do fim para comparar com a vinheta"]
+    ruins = [d for d in difs if d > 40]
+    if len(ruins) >= 2:
+        return ["O fim do reel não é a vinheta da Cardápio Web (diferença média {:.0f} nos últimos {:.1f} s): deixe no final só a "
+                "transição da marca, sem take do vídeo".format(sum(difs) / len(difs), dv)], []
+    return [], []
+
+
 def medir_volume(arq):
     try:
         r = _ff(["-i", str(arq), "-vn", "-af", "ebur128", "-f", "null", "-"])
@@ -245,6 +282,9 @@ def conferir(final, pasta, bruto=None):
     g, a = medir_imagem(final, dur)
     graves += g
     avisos += a + medir_volume(final)
+    g, a = medir_final(final, dur)
+    graves += g
+    avisos += a
     g, a, achados = ouvir(final, pasta, bruto)
     graves += g
     avisos += a

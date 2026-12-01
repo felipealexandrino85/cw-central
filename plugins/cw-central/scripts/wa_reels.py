@@ -437,6 +437,15 @@ def _video_leve(origem, destino):
     return destino
 
 
+def resumir(t, n=240):
+    """Item do checklist no aviso: inteiro até n caracteres; acima disso, corta numa palavra com "…" (antes: [:90] cortava no meio,
+    ex.: "não cortar palavras (")."""
+    t = re.sub(r"\s+", " ", t or "").strip()
+    if len(t) <= n:
+        return t
+    return t[:n].rsplit(" ", 1)[0].rstrip(" ,;:(") + "…"
+
+
 def cmd_pendentes(a):
     est = ler(ESTADO, {})
     acoes, erros = [], []
@@ -510,7 +519,7 @@ def cmd_pendentes(a):
                 leg = "\n📝 Legenda sugerida para o post:\n{}\n".format(leg[:600]) if leg else ""
                 ck = c.get("checklist") or []
                 ic = {"feito": "✅", "nao_feito": "❌", "sem_medida": "❓"}
-                lista = ("\n" + "\n".join("{} {}".format(ic.get(x.get("status"), "❓"), (x.get("item") or "")[:90]) for x in ck[:10])
+                lista = ("\n" + "\n".join("{} {}".format(ic.get(x.get("status"), "❓"), resumir(x.get("item"))) for x in ck[:10])
                          + ("\n❓ = confira você no vídeo" if any(x.get("status") == "sem_medida" for x in ck) else "") + "\n") if ck else "\n"
                 acoes.append({"place": place, "chave": ch, "arquivo": str(leve), "corte": c["id"],
                               "texto": "Seu reel ficou pronto{}! 🎬{}Responda *aprovado* para mandar para a Publicação, ou diga o que mudar "

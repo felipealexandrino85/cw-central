@@ -5376,8 +5376,16 @@ quem muda o estilo é o time, pela Oficina (✨ Melhorar).
 PARA SER RÁPIDO (vale por cima da receita):
 - Rode os scripts do estilo com "python3 script.py ..." (sem -I): a transcrição deles vai para a Groq, como no podcast.
 - Revisão das legendas (obrigatória): assim que a transcrição palavra por palavra do estilo estiver pronta (ex.: palavras.json depois
-  do "analisar") e ANTES do plano/montagem, rode: python3 {legendas} revisar <arquivo de palavras> --contexto "{titulo}"
-  (corrige marcas, nomes e termos pelo dicionário do time; o tempo das palavras não muda).
+  do "analisar") e ANTES do plano/montagem, rode: python3 {legendas} revisar <arquivo de palavras> --pontuar --contexto "{titulo}"
+  no arquivo que o plano lê (no reel.py: analise.json) (corrige marcas, nomes e termos pelo dicionário do time e põe vírgula, ponto
+  e interrogação; o tempo das palavras não muda).
+PADRÃO DO TIME PARA TODO REEL (Felipe, 01/12/2026; vale por cima da receita e dos aprendizados do estilo):
+- Legenda COM pontuação correta (vírgula, ponto final, interrogação): é o --pontuar acima. Não tire a pontuação depois.
+- Cortes menos agressivos, sem palavra cortada no meio, e zoom leve (no máximo 1,12x): logo depois do "plano" do estilo e ANTES das
+  cenas e do "montar", rode: python3 {padrao} plano <pasta de trabalho do estilo> (regrava plano.json e linha_do_tempo.txt).
+  Se rodar o "plano" de novo, rode este passo de novo.
+- O final é SÓ a vinheta da Cardápio Web (o "Final CW" do montar): nenhum take do vídeo depois da fala, por cima ou no lugar dela.
+  A conferência compara o fim do reel com a vinheta e marca defeito se não bater.
 - Resolução: TUDO em 1080x1920 (--res 1080x1920), inclusive o final: é o máximo que Instagram e TikTok mostram e o render
   sai 3–4x mais rápido. Não renderize em 4K (2160x3840), mesmo que a receita diga.
 - Não escreva compositor nem mixador próprio: o montar do estilo (com o edicao.json) faz corte, efeitos, trilha e mix. Script próprio
@@ -5788,7 +5796,7 @@ def produzir_reel(item, pasta, passo):
     bruto_qc = trecho["fala"] if trecho else base / "bruto"
     comum = dict(cid=cid, titulo=c["titulo"], bruto=(trecho or {}).get("bruto", base / "bruto"),
                  material=(trecho or {}).get("material", base / "material.txt"), transc=(trecho or {}).get("transc", base / "transcricao.json"),
-                 transc_txt=(trecho or {}).get("transc_txt", base / "transcricao.txt"), pasta=pasta, biblioteca=BIBLIOTECA_CW, legendas=AQUI / "legendas.py",
+                 transc_txt=(trecho or {}).get("transc_txt", base / "transcricao.txt"), pasta=pasta, biblioteca=BIBLIOTECA_CW, legendas=AQUI / "legendas.py", padrao=AQUI / "reel_padrao.py",
                  higgs="Higgsfield liberado: até {} geração(ões) (ferramenta cw-studios › gerar).".format(higgs) if higgs else "Higgsfield: não use.",
                  receita=rec or "Reel vertical 1080x1920 no padrão Reels-CW-01 da Cardápio Web.")
 

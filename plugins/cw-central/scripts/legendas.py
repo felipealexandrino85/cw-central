@@ -220,7 +220,58 @@ def sobra_de_moeda(palavras):
     return mudou
 
 
-def revisar_arquivo(arq, contexto="", campo="w"):
+PONTUAR = """Você põe a PONTUAÇÃO na legenda de um vídeo da Cardápio Web (reels para donos de restaurante e delivery). Contexto: {contexto}
+A transcrição automática veio com pouca ou nenhuma pontuação. Abaixo, a fala com o número de cada palavra entre colchetes.
+Diga, para cada palavra que deve TERMINAR com pontuação, qual sinal: "," "." "?" ou "!". Vírgula onde a fala pede pausa ou separa
+termos (vocativo, enumeração, antes de "mas", oração intercalada); ponto no fim de cada frase; interrogação em pergunta; exclamação
+só em exclamação clara. Não mude, junte nem apague palavras. Palavra sem sinal fica fora da lista.
+Responda APENAS com JSON: {{"pontos": [{{"i": 12, "p": ","}}, {{"i": 20, "p": "?"}}]}}
+
+{texto}"""
+FIM_FRASE = re.compile(r"[.?!…]$")
+
+
+def pontuar(palavras, contexto, modelo):
+    """(1.87.0) Pontuação da legenda (Felipe, 01/12/2026: "as legendas saem sem pontuação"). Só troca o sinal no fim de cada
+    palavra (o texto e o tempo não mudam); depois de ponto, interrogação ou exclamação a palavra seguinte começa com maiúscula."""
+    import ferramentas_mcp
+    mudou = []
+    idx = [i for i, p in enumerate(palavras) if p]
+    for a in range(0, len(idx), 400):
+        bloco = idx[a:a + 400]
+        texto = " ".join("[{}]{}".format(i, palavras[i]) for i in bloco)
+        try:
+            r = ferramentas_mcp.chamar({"acao": "texto", "ferramenta": "openrouter", "modelo": modelo, "etapa": "revisao_legenda",
+                                        "instrucao": "Responda só com JSON válido.", "trabalho": "pontuar_legenda",
+                                        "texto": PONTUAR.format(contexto=contexto or "(sem contexto)", texto=texto)}, timeout=120)
+            j = json.loads(re.search(r"\{.*\}", r.get("texto") or "", re.S).group(0))
+        except Exception as e:
+            print("pontuação da legenda: a IA não respondeu ({}); a legenda segue como veio".format(e), file=sys.stderr)
+            continue
+        sinais = {}
+        for x in j.get("pontos") or []:
+            try:
+                i, s = int(x.get("i")), str(x.get("p") or "").strip()
+            except (TypeError, ValueError):
+                continue
+            if i in bloco and s in (",", ".", "?", "!"):
+                sinais[i] = s
+        if len(sinais) < len(bloco) / 40:   # resposta vazia ou quase: não apaga a pontuação que já existe
+            print("pontuação da legenda: a IA devolveu só {} sinal(is) para {} palavras; fica como veio".format(len(sinais), len(bloco)), file=sys.stderr)
+            continue
+        for k, i in enumerate(bloco):
+            antes = palavras[i]
+            base = re.sub(r"[.,!?]+$", "", antes) if not antes.endswith("…") else antes
+            novo = base + sinais.get(i, "") if base else antes
+            if k and FIM_FRASE.search(palavras[bloco[k - 1]]) and novo[:1].islower():
+                novo = novo[:1].upper() + novo[1:]
+            if novo != antes:
+                mudou.append({"i": i, "de": antes, "para": novo, "por_que": "pontuação"})
+                palavras[i] = novo
+    return mudou
+
+
+def revisar_arquivo(arq, contexto="", campo="w", com_pontuacao=False):
     arq = Path(arq)
     dados = json.loads(arq.read_text(encoding="utf-8"))
     lista = dados["words"] if isinstance(dados, dict) else dados
@@ -229,6 +280,8 @@ def revisar_arquivo(arq, contexto="", campo="w"):
     mudou = sobra_de_moeda(palavras)
     mudou += pelo_dicionario(palavras, gloss)
     mudou += pela_ia(palavras, contexto, gloss, modelo_da_etapa())
+    if com_pontuacao:
+        mudou += pontuar(palavras, contexto, modelo_da_etapa())
     if mudou:
         arq.with_name(arq.stem + ".antes_revisao.json").write_text(arq.read_text(encoding="utf-8"), encoding="utf-8")
         for k, w in enumerate(lista):
@@ -253,6 +306,7 @@ def main():
     r.add_argument("arquivo")
     r.add_argument("--contexto", default="")
     r.add_argument("--campo", default="w")
+    r.add_argument("--pontuar", action="store_true", help="põe vírgula, ponto e interrogação (reels)")
     f = sp.add_parser("final")
     f.add_argument("arquivo")
     f.add_argument("--contexto", default="")
@@ -266,7 +320,7 @@ def main():
         for m in mudou:
             print("  [{}] {} → {} ({})".format(m["i"], m["de"], m["para"], m["por_que"]))
         return
-    mudou = revisar_arquivo(a.arquivo, a.contexto, a.campo)
+    mudou = revisar_arquivo(a.arquivo, a.contexto, a.campo, a.pontuar)
     print("legenda revisada: {} correção(ões)".format(len(mudou)))
     for m in mudou:
         print("  [{}] {} → {} ({})".format(m["i"], m["de"], m["para"], m["por_que"]))
