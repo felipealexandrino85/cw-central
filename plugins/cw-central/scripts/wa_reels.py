@@ -16,6 +16,8 @@ O agente recebe a mensagem no WhatsApp e chama este script; a esteira no servido
   estado   --place P                        como estão os reels desta pessoa
   ouvir    --arquivo AUDIO                  transcreve um áudio do WhatsApp (pedido de ajuste falado), na Groq como o podcast
   subir    --dir D                          (sozinho, em segundo plano) manda a pasta direto para o servidor, sem esperar o Drive
+  link     --place P                        vídeo grande demais (o OpenBot não baixou): devolve um link da Central para a pessoa subir
+                                            o vídeo direto no Drive; o resto segue igual pelo WhatsApp
 
 Saída: sempre JSON numa linha ({"ok": true, ...} ou {"ok": false, "erro": "..."}), com "texto" quando há algo a responder.
 P é o id da conversa do WhatsApp (ex.: 5585999990000@s.whatsapp.net); o número sai dele. Só número ligado a um editor ativo
@@ -50,6 +52,7 @@ ZONA = os.environ.get("CW_WA_ZONA", "us-central1-a")
 PROJETO = os.environ.get("CW_WA_PROJETO", "cw-cast-dashboard")
 DIRETO_REMOTO = "/srv/cw-entrada"
 FUSO = "America/Sao_Paulo"
+CENTRAL_URL = os.environ.get("CW_CENTRAL_URL", "https://felipealexandrino85.github.io/cw-studios-central/")
 
 
 def saida(**x):
@@ -199,6 +202,41 @@ PERGUNTAS = ("Recebi, {nome}! 🎬 Antes de editar, me conta como você quer ess
              "Se tiver mais arquivos (tela do sistema, prints), mande também. Se quiser a edição padrão, responda *padrão*.")
 
 
+def nome_pedido(r):
+    nome = "WA {} {}".format(datetime.now().strftime("%Y-%m-%d %Hh%M"), nome_seguro(r.get("nome"), 30))
+    return nome + (" - " + nome_seguro(r["titulo"]) if r.get("titulo") else "")
+
+
+def cmd_link(a):
+    """Vídeo que o OpenBot não baixou (grande demais): link da Central para a pessoa subir direto no Drive."""
+    numero, c = resolver(a.place, a.numero)
+    if not c:
+        return saida(ok=False, recusado=True, texto=RECUSA)
+    est = ler(ESTADO, {})
+    r = est.setdefault("rascunhos", {}).get(numero) or {"dir": str(RASCUNHOS / numero / time.strftime("%Y%m%d-%H%M%S")), "arquivos": []}
+    Path(r["dir"]).mkdir(parents=True, exist_ok=True)
+    primeiro = not r["arquivos"] and not r.get("upload")
+    r.update(place=a.place, nome=c["nome"], ultimo=time.time(), titulo=a.titulo or r.get("titulo"))
+    up = r.get("upload")
+    if up and up.get("recebido"):   # um link por reel: o que já subiu fica; mais arquivos vão pelo link do próximo reel
+        return saida(ok=True, texto="Já recebi o vídeo pelo link deste reel. Diga *pode* para começar (ou mande mais arquivos pequenos aqui mesmo).")
+    if not up:
+        nome = nome_pedido(r)
+        up = {"codigo": rpc("cw_wa_upload_criar", p_numero=numero, p_nome=nome), "nome": nome}
+    r["upload"] = up
+    if primeiro:
+        r["briefing_pedido"] = time.time()
+    est["rascunhos"][numero] = r
+    gravar(ESTADO, est)
+    link = "{}#enviar/{}".format(CENTRAL_URL, up["codigo"])
+    texto = ("Esse vídeo é grande demais para chegar por aqui 📦. Sobe por este link (abre a Central, entra com o seu e-mail da "
+             "Cardápio Web e escolhe o vídeo; pode mandar mais de um arquivo):\n{}\nO link vale 2 dias. Quando terminar, eu te aviso aqui.").format(link)
+    if primeiro and not r.get("briefing"):
+        texto += ("\n\nEnquanto isso, me conta como você quer esse reel (em uma mensagem ou áudio, só o que importar):\n"
+                  + PERGUNTAS.format(nome=c["nome"].split()[0]).split("\n", 1)[1])
+    return saida(ok=True, link=link, texto=texto)
+
+
 def cmd_briefing(a):
     numero, c = resolver(a.place, a.numero)
     if not c:
@@ -220,15 +258,24 @@ def cmd_briefing(a):
                  + "\n\nResponda *pode* para começar, ou me corrija o que ficou errado.")
 
 
+class EsperandoLink(RuntimeError):
+    pass
+
+
 def _enviar(est, numero):
     r = est["rascunhos"][numero]
     pasta = Path(r["dir"])
-    if not pasta.is_dir() or not any(pasta.iterdir()):
+    up = r.get("upload")
+    if up:   # (1.85.0) vídeo que subiu pelo link da Central: a pasta já está no Drive, em "WhatsApp (copiando)"
+        if not up.get("recebido"):
+            raise EsperandoLink("o vídeo do link ainda não foi enviado")
+        remoto = raiz_drive() / COPIANDO_REL / up["nome"]
+        if not remoto.is_dir() or not any(f.is_file() for f in remoto.iterdir()):
+            raise EsperandoLink("o vídeo do link ainda está chegando no Drive deste Mac")
+    elif not pasta.is_dir() or not any(pasta.iterdir()):
         est["rascunhos"].pop(numero, None)
         raise RuntimeError("não há arquivos guardados para enviar")
-    nome = "WA {} {}".format(datetime.now().strftime("%Y-%m-%d %Hh%M"), nome_seguro(r.get("nome"), 30))
-    if r.get("titulo"):
-        nome += " - " + nome_seguro(r["titulo"])
+    nome = up["nome"] if up else nome_pedido(r)
     rel = "{}/{}".format(ENTRADA_REL, nome)
     destino = raiz_drive() / rel
     if destino.exists():
@@ -236,13 +283,25 @@ def _enviar(est, numero):
     briefing = r.get("briefing") or ""
     rpc("cw_wa_registrar", p_numero=numero, p_pasta=rel, p_briefing=briefing or None)   # registra antes: a esteira pode achar a pasta logo
     if briefing:   # o pedido vai junto na pasta (a esteira lê também, se a central não tiver)
+        pasta.mkdir(parents=True, exist_ok=True)
         (pasta / "BRIEFING.txt").write_text(briefing + "\n", encoding="utf-8")
     tmp = raiz_drive() / COPIANDO_REL / nome   # copia fora da entrada e move pronta: a esteira nunca vê a pasta pela metade
     tmp.parent.mkdir(parents=True, exist_ok=True)
-    shutil.rmtree(tmp, ignore_errors=True)
-    shutil.copytree(pasta, tmp)
-    os.replace(tmp, destino)
-    subir_direto(pasta, rel)
+    if up:   # o que veio pelo link já está em tmp: junta os arquivos daqui (prints, briefing) e move
+        for f in pasta.iterdir() if pasta.is_dir() else []:
+            if f.is_file():
+                shutil.copy2(f, tmp / f.name)
+        os.replace(tmp, destino)
+        shutil.rmtree(pasta, ignore_errors=True)
+        try:
+            rpc("cw_wa_upload_usado", p_codigo=up["codigo"])
+        except central.ErroCentral:
+            pass
+    else:
+        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.copytree(pasta, tmp)
+        os.replace(tmp, destino)
+        subir_direto(pasta, rel)
     est["rascunhos"].pop(numero, None)
     est.setdefault("pedidos", {})[rel] = {"numero": numero, "place": r["place"], "nome": r.get("nome"), "titulo": r.get("titulo"),
                                          "criado": time.time()}
@@ -351,6 +410,10 @@ def cmd_enviar(a):
         return saida(ok=False, erro="sem arquivos", texto="Não tenho nenhum vídeo seu esperando. Mande o vídeo do reel aqui.")
     try:
         nome = _enviar(est, numero)
+    except EsperandoLink as e:
+        est["rascunhos"][numero]["pode"] = True   # começa sozinho assim que o vídeo chegar
+        gravar(ESTADO, est)
+        return saida(ok=True, esperando=True, texto="Combinado! Começo assim que o vídeo do link chegar ({}).".format(e))
     finally:
         gravar(ESTADO, est)
     return saida(ok=True, pasta=nome, texto=texto_inicio(info()))
@@ -376,12 +439,32 @@ def _video_leve(origem, destino):
 def cmd_pendentes(a):
     est = ler(ESTADO, {})
     acoes, erros = [], []
+    if any(r.get("upload") and not r["upload"].get("recebido") for r in est.get("rascunhos", {}).values()):
+        try:   # (1.85.0) vídeo que a pessoa subiu pelo link da Central
+            ups = {u["codigo"]: u for u in rpc("cw_wa_uploads") or []}
+        except central.ErroCentral as e:
+            ups = {}
+            erros.append("envios pelo link: {}".format(e))
+        for numero, r in est.get("rascunhos", {}).items():
+            up = r.get("upload")
+            u = ups.get((up or {}).get("codigo"))
+            if up and not up.get("recebido") and u and u.get("estado") in ("enviado", "usado"):
+                up["recebido"] = u.get("arquivos") or []
+                r["ultimo"] = time.time()
+                n = len(up["recebido"])
+                acoes.append({"place": r["place"], "chave": "link:" + up["codigo"],
+                              "texto": "Recebi pelo link {} arquivo{}! 🎬{}".format(n, "s" if n != 1 else "",
+                                       "" if r.get("briefing") else " Agora me diga como quer a edição (ou *padrão*).")})
     for numero, r in list(est.get("rascunhos", {}).items()):   # quem mandou e não disse "pronto": começa sozinho
         espera = a.espera if r.get("briefing") else max(a.espera, 900)   # sem briefing respondido, espera 15 min antes de ir no padrão
-        if time.time() - float(r.get("ultimo") or 0) >= espera:
+        if r.get("upload") and not r["upload"].get("recebido"):
+            continue   # ainda esperando o vídeo do link
+        if r.get("pode") or time.time() - float(r.get("ultimo") or 0) >= espera:
             try:
                 _enviar(est, numero)
                 acoes.append({"place": r["place"], "chave": "inicio:" + r["dir"], "texto": texto_inicio(info())})
+            except EsperandoLink:
+                pass   # o Drive deste Mac ainda não trouxe a pasta: tenta na próxima volta
             except Exception as e:
                 erros.append("rascunho de {}: {}".format(numero, e))
     gravar(ESTADO, est)
@@ -485,7 +568,11 @@ def cmd_estado(a):
     est = ler(ESTADO, {})
     linhas = []
     if numero in est.get("rascunhos", {}):
-        linhas.append("Tenho {} arquivo(s) seu(s) esperando você dizer *pronto*.".format(len(est["rascunhos"][numero]["arquivos"])))
+        r_ = est["rascunhos"][numero]
+        if r_.get("upload") and not r_["upload"].get("recebido"):
+            linhas.append("Estou esperando o vídeo pelo link que te mandei: {}#enviar/{}".format(CENTRAL_URL, r_["upload"]["codigo"]))
+        else:
+            linhas.append("Tenho {} arquivo(s) seu(s) esperando você dizer *pronto*.".format(len(r_["arquivos"]) + len((r_.get("upload") or {}).get("recebido") or [])))
     NOMES = {"na_fila": "na fila", "produzindo": "editando", "previa": "pronto, esperando sua aprovação (a prévia está aqui na conversa)",
              "aprovado": "aprovado, indo para a Publicação", "entregue": "entregue na Publicação", "erro": "com erro (a gestão já vê na Central)",
              "reprovado": "não saiu (a gestão já vê na Central)", "pausado": "pausado pela gestão"}
@@ -538,12 +625,13 @@ def main():
     ap = argparse.ArgumentParser(description="Reels pelo WhatsApp (agente FabI.Ano WhatsApp)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("entrar")
-    for nome in ("receber", "enviar", "decidir", "estado", "briefing"):
+    for nome in ("receber", "enviar", "decidir", "estado", "briefing", "link"):
         p = sub.add_parser(nome)
         p.add_argument("--place", required=True)
         p.add_argument("--numero")
         if nome == "receber":
             p.add_argument("--arquivo", action="append", required=True)
+        if nome in ("receber", "link"):
             p.add_argument("--titulo")
         if nome == "briefing":
             p.add_argument("--texto", required=True)
@@ -563,7 +651,7 @@ def main():
     a = ap.parse_args()
     try:
         return {"entrar": cmd_entrar, "receber": cmd_receber, "enviar": cmd_enviar, "pendentes": cmd_pendentes, "avisado": cmd_avisado,
-                "decidir": cmd_decidir, "estado": cmd_estado, "ouvir": cmd_ouvir, "briefing": cmd_briefing, "subir": cmd_subir}[a.cmd](a)
+                "decidir": cmd_decidir, "estado": cmd_estado, "ouvir": cmd_ouvir, "briefing": cmd_briefing, "subir": cmd_subir, "link": cmd_link}[a.cmd](a)
     except (central.ErroCentral, RuntimeError, ValueError, OSError, subprocess.SubprocessError) as e:
         return saida(ok=False, erro=str(e))
 
