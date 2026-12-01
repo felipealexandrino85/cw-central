@@ -207,14 +207,134 @@ def preparar_reel(ep):
         (pasta / "transcricao.txt").write_text("\n".join("[{}] {}".format(hms(s["inicio"]), s["texto"]) for s in segs), encoding="utf-8")
         (pasta / "material.txt").write_text("Fala principal (com áudio): {}\nTodos os vídeos da pasta:\n{}".format(
             principal, "\n".join("- {} ({:.0f} s)".format(f, ffprobe_dur(f) or 0) for f in videos)), encoding="utf-8")
+        try:
+            cortes = trechos_do_reel(eid, pasta, bruto, dur)
+        except Exception:   # a escolha falhou: segue um reel do vídeo inteiro, como antes (o item da quantidade sai ❌ na conferência)
+            log("escolha dos cortes do reel", eid, "falhou, seguindo com um reel só:", traceback.format_exc()[-400:])
+            cortes = []
         srv("episodio", id=eid, estado="pronto", etapa="na produção do FabI.Ano", progresso=100)
-        srv("reel_pronto", id=eid)
+        srv("reel_pronto", id=eid, **({"cortes": cortes} if cortes else {}))
         log("reel", eid, "pronto para editar" + (" (veio direto do WhatsApp)" if direto else ""))
         if direto:
             shutil.rmtree(direto, ignore_errors=True)
     except Exception as e:
         log("preparo do reel", eid, "falhou:", traceback.format_exc()[-600:])
         srv("episodio", id=eid, estado="erro", erro=str(e)[:500])
+
+
+NUMEROS = {"um": 1, "uma": 1, "dois": 2, "duas": 2, "três": 3, "tres": 3, "quatro": 4, "cinco": 5, "seis": 6, "sete": 7, "oito": 8,
+           "nove": 9, "dez": 10}
+_NUM = r"(\d{1,2}|" + "|".join(NUMEROS) + r")"
+QTD_CORTES = re.compile(r"\b" + _NUM + r"(?:\s*(?:a|ou|até|-|–)\s*" + _NUM + r")?\s+(?:cortes?|reels?|clipes?|shorts?)\b", re.I)
+DURACAO = re.compile(r"(?:de\s+)?\d+\s*(?:s|seg\w*|min\w*)\b.*", re.I)
+
+
+def cortes_pedidos(texto):
+    """(1.86.0) Quantos cortes o briefing pede: (mínimo, máximo), ou None para um reel só. "4 a 5 cortes" = (4, 5)."""
+    m = QTD_CORTES.search(texto or "")
+    if not m:
+        return None
+    num = lambda x: int(x) if x.isdigit() else NUMEROS[x.lower()]
+    a, b = sorted((num(m.group(1)), num(m.group(2) or m.group(1))))
+    return (max(1, a), min(b, 10)) if b >= 2 else None
+
+
+def item_sem_quantidade(item):
+    """No corte de um vídeo com vários, o item "fazer 4 a 5 cortes, de 30 s a 1 min" vira só a duração (cada reel não faz 5 cortes)."""
+    if not QTD_CORTES.search(item):
+        return item
+    d = DURACAO.search(item)
+    return "Duração {}".format(d.group(0).strip(" .,;")) if d else None
+
+
+SELECAO_REEL = """Você escolhe os trechos de um vídeo gravado por alguém do time da Cardápio Web (sistema para restaurantes e delivery)
+para virar reels verticais. Nesta pasta: transcricao.txt (linhas com [hh:mm:ss]) e transcricao.json (tempo por palavra: "i" e "f"
+em segundos). O vídeo tem {dur:.0f} s.
+Pedido de quem mandou:
+{briefing}
+Escolha de {a} a {b} trechos (o maior número que o vídeo render bem), cada um com a duração pedida (sem duração no pedido: 30 a 60 s),
+sem sobrepor e sem dois sobre a mesma ideia. Cada trecho faz sentido sozinho:
+- GANCHO nos 3 primeiros segundos: começa na primeira palavra de uma frase forte; nunca em conectivo ("Mas…", "E aí…", "Então…")
+  nem em referência ao que ficou fora ("como eu falei").
+- PAYOFF (conclusão, número, conselho) dentro do trecho; o fim é a última palavra de uma frase fechada, com a ideia fechada.
+- Teste do estranho: quem nunca viu o vídeo entende do primeiro ao último segundo.
+A edição depois tira repetições, erros e respirações: conte a duração já pensando nessa limpeza.
+Tempos EXATOS de transcricao.json (início = "i" da primeira palavra; fim = "f" da última).
+Responda APENAS com JSON: {{"resumo": "1-2 linhas", "cortes": [{{"titulo": "...", "inicio": segundos, "fim": segundos,
+"gancho": "primeira frase", "payoff": "a frase do arremate, copiada literalmente da transcrição", "motivo": "por que funciona"}}]}}"""
+
+
+def trechos_do_reel(eid, pasta, bruto, dur):
+    """(1.86.0) O briefing pediu vários cortes do vídeo: escolhe os trechos na transcrição, com as pontas ajustadas como no Titeu
+    (frase, payoff, silêncio). Sem pedido de quantidade: [] (um reel do vídeo inteiro, como antes)."""
+    arq = bruto / "BRIEFING.txt"
+    briefing = arq.read_text(encoding="utf-8", errors="replace").strip() if arq.is_file() else ""
+    qtd = cortes_pedidos(briefing)
+    if not qtd or not dur:
+        return []
+    srv("episodio", id=eid, etapa="escolhendo os cortes pedidos", progresso=90)
+    r = json_final(claude(SELECAO_REEL.format(dur=dur, briefing=briefing, a=qtd[0], b=qtd[1]), pasta, "opus", limite=1800))
+
+    def valido(c):
+        try:
+            return 0 <= float(c["inicio"]) < float(c["fim"]) <= dur + 1
+        except (KeyError, TypeError, ValueError):
+            return False
+    cortes = [c for c in r.get("cortes") or [] if valido(c)][:qtd[1]]
+    if not cortes:
+        raise RuntimeError("nenhum trecho válido: " + (r.get("resumo") or "")[:300])
+    estruturar(eid, cortes)
+    fim_por_ideia(eid, cortes, pasta)
+    log("reel", eid, "dividido em", len(cortes), "cortes:", "; ".join((c.get("titulo") or "")[:40] for c in cortes))
+    return [{"titulo": (c.get("titulo") or "Corte {}".format(i + 1))[:200], "inicio": round(max(0.0, float(c["inicio"])), 2),
+             "fim": round(min(dur, float(c["fim"])), 2), "gancho": c.get("gancho"), "motivo": c.get("motivo")} for i, c in enumerate(cortes)]
+
+
+def principal_do_reel(base):
+    try:
+        m = re.search(r"Fala principal \(com áudio\): (.+)", (base / "material.txt").read_text(encoding="utf-8"))
+        if m and Path(m.group(1).strip()).is_file():
+            return Path(m.group(1).strip())
+    except OSError:
+        pass
+    import qc_reel
+    return qc_reel.bruto_principal(base / "bruto")
+
+
+def trecho_do_reel(c, base, pasta):
+    """(1.86.0) Corte de um vídeo com vários: só o trecho da fala (com folga), a transcrição dele com o tempo a partir de 0 e o
+    material. A edição e a conferência trabalham neste trecho, não no vídeo inteiro."""
+    d = pasta / "trecho"
+    fala = d / "fala.mp4"
+    ini, fim = max(0.0, float(c["inicio"]) - 0.3), float(c["fim"]) + 0.3
+    principal = principal_do_reel(base)
+    if not principal:
+        raise RuntimeError("não achei o vídeo da fala na pasta do reel")
+    marca = d / "trecho.json"
+    try:
+        feito = json.loads(marca.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        feito = None
+    if not fala.is_file() or feito != [ini, fim]:
+        d.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", str(ini), "-i", str(principal), "-t", str(fim - ini),
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+                        str(fala)], check=True)
+        marca.write_text(json.dumps([ini, fim]), encoding="utf-8")
+    segs = []
+    for sg in json.loads((base / "transcricao.json").read_text(encoding="utf-8")):
+        ws = [dict(w, i=round(float(w["i"]) - ini, 2), f=round(float(w["f"]) - ini, 2)) for w in sg.get("palavras") or []
+              if ini <= float(w["i"]) < fim]
+        if ws:
+            segs.append(dict(sg, inicio=ws[0]["i"], fim=ws[-1]["f"], texto=" ".join(w["p"].strip() for w in ws), palavras=ws))
+    (d / "transcricao.json").write_text(json.dumps(segs, ensure_ascii=False), encoding="utf-8")
+    (d / "transcricao.txt").write_text("\n".join("[{}] {}".format(hms(s["inicio"]), s["texto"]) for s in segs), encoding="utf-8")
+    outros = [f for f in sorted((base / "bruto").rglob("*")) if f.is_file() and f != principal and f.name != "BRIEFING.txt"]
+    (d / "material.txt").write_text(
+        "Fala principal deste corte (já cortada: {:.1f}–{:.1f} s do vídeo original {}): {}\n".format(ini, fim, principal.name, fala)
+        + ("Outros arquivos da pasta original, sem cortar (a tela gravada não está alinhada a este trecho: use só o que for do assunto):\n"
+           + "\n".join("- {}".format(f) for f in outros) if outros else ""), encoding="utf-8")
+    return {"bruto": d, "fala": fala, "transc": d / "transcricao.json", "transc_txt": d / "transcricao.txt", "material": d / "material.txt"}
 
 
 MAPA = """Você recebe a transcrição de um episódio do CW Cast (podcast da Cardápio Web sobre gestão, marketing e finanças para
@@ -5655,13 +5775,25 @@ def produzir_reel(item, pasta, passo):
     if rec and skill_est.is_dir():
         rec = "A pasta desta skill (\"a pasta desta skill\" na receita) é {}. Use {} como TRAB.\n\n{}".format(skill_est, pasta, rec)
     dirs = [base / "bruto", BIBLIOTECA_CW] + ([skill_est] if skill_est.is_dir() else [])
-    comum = dict(cid=cid, titulo=c["titulo"], bruto=base / "bruto", material=base / "material.txt", transc=base / "transcricao.json",
-                 transc_txt=base / "transcricao.txt", pasta=pasta, biblioteca=BIBLIOTECA_CW, legendas=AQUI / "legendas.py",
+    # (1.86.0) vídeo dividido em vários cortes: cada um trabalha só no trecho dele
+    n_cortes = int(lote.get("quantidade") or 1)
+    trecho, sobre = None, ""
+    if n_cortes > 1:
+        cid += "c{:02d}".format(int(c["ordem"]))
+        passo("Separando o trecho do corte")
+        trecho = trecho_do_reel(c, base, pasta)
+        sobre = ("ESTE REEL É O CORTE {} DE {} TIRADOS DO MESMO VÍDEO: o material em {} já é só o trecho dele (gancho: \"{}\"). "
+                 "Edite só esse trecho; os outros momentos do vídeo viram outros reels.\n").format(
+                     c["ordem"], n_cortes, trecho["bruto"], (c.get("gancho") or c["titulo"])[:200])
+    bruto_qc = trecho["fala"] if trecho else base / "bruto"
+    comum = dict(cid=cid, titulo=c["titulo"], bruto=(trecho or {}).get("bruto", base / "bruto"),
+                 material=(trecho or {}).get("material", base / "material.txt"), transc=(trecho or {}).get("transc", base / "transcricao.json"),
+                 transc_txt=(trecho or {}).get("transc_txt", base / "transcricao.txt"), pasta=pasta, biblioteca=BIBLIOTECA_CW, legendas=AQUI / "legendas.py",
                  higgs="Higgsfield liberado: até {} geração(ões) (ferramenta cw-studios › gerar).".format(higgs) if higgs else "Higgsfield: não use.",
                  receita=rec or "Reel vertical 1080x1920 no padrão Reels-CW-01 da Cardápio Web.")
 
     def chamar(instrucao, resposta=RESPOSTA_REEL, limite=5400, modelo=None):
-        return json_final(claude(PRODUCAO_REEL.format(ajuste=instrucao, **comum) + resposta, pasta, modelo or MODELO_REEL, ao_passo=passo,
+        return json_final(claude(PRODUCAO_REEL.format(ajuste=sobre + instrucao, **comum) + resposta, pasta, modelo or MODELO_REEL, ao_passo=passo,
                                  limite=limite, extra_dirs=dirs, higgs=higgs, higgs_lote=lote["id"]))
 
     # briefing de quem mandou (WhatsApp: vem nas instruções do lote; Drive: BRIEFING.txt na pasta) = checklist obrigatório
@@ -5671,6 +5803,8 @@ def produzir_reel(item, pasta, passo):
     if re.fullmatch(r"edi[cç][aã]o padr[aã]o do estilo", briefing, re.I):
         briefing = ""
     briefing_itens = [x.strip(" -•\t") for x in re.split(r"\n+|;\s*", briefing) if len(x.strip(" -•\t")) >= 3]
+    if trecho:   # "fazer 4 a 5 cortes" já foi cumprido na divisão: em cada corte fica só a duração
+        briefing_itens = [x for x in map(item_sem_quantidade, briefing_itens) if x]
     pedido_bloco = ("\nPEDIDO DE QUEM MANDOU O VÍDEO (cumpra CADA item; no \"motivo\", um ✅ ou ❌ por item, com o tempo no vídeo; "
                     "item que não deu é ❌ com o porquê, nunca diga que fez o que não fez):\n"
                     + "\n".join("{}. {}".format(i + 1, x) for i, x in enumerate(briefing_itens)) + "\n") if briefing_itens else ""
@@ -5716,7 +5850,7 @@ def produzir_reel(item, pasta, passo):
             mont = (mont if mont.is_absolute() else pasta / mont) if mont else None
             if mont and mont.is_file():
                 passo("Conferindo a montagem")
-                qa = conferir_montagem_reel(mont, pasta, base / "bruto")
+                qa = conferir_montagem_reel(mont, pasta, bruto_qc)
                 if qa["graves"]:
                     log("montagem do reel", cid, "com defeito, corrigindo:", "; ".join(qa["graves"])[:400])
                     passo("Montagem com defeito: corrigindo")
@@ -5728,7 +5862,7 @@ def produzir_reel(item, pasta, passo):
                         mont = novo if novo.is_file() else mont
                     except RuntimeError as e:
                         log("correção da montagem do reel", cid, "sem resposta:", e)
-                    qa = conferir_montagem_reel(mont, pasta, base / "bruto")
+                    qa = conferir_montagem_reel(mont, pasta, bruto_qc)
                 etapas["montagem"] = {"arquivo": str(mont), "tam": mont.stat().st_size, "palavras": ra.get("palavras"), "graves": qa["graves"]}
                 gravar_atomico(etapas_arq, json.dumps(etapas, ensure_ascii=False, indent=1))
             else:
@@ -5755,7 +5889,7 @@ def produzir_reel(item, pasta, passo):
     previa = Path(r.get("previa") or final)
     if not previa.is_absolute():
         previa = pasta / previa
-    qc = conferir_reel(final, pasta, base / "bruto", passo)
+    qc = conferir_reel(final, pasta, bruto_qc, passo)
     pedido_itens = [i["pedido"] for i in itens] if ajuste else briefing_itens
     pedido = conferir_pedido_reel(pedido_itens, pasta, final)
     faltou = [x for x in pedido if x["status"] == "nao_feito"]
@@ -5791,7 +5925,7 @@ def produzir_reel(item, pasta, passo):
             previa = previa if previa.is_absolute() else pasta / previa
             r["legenda_post"] = r2.get("legenda_post") or r.get("legenda_post")
             r["aprovado"], r["motivo"] = r2.get("aprovado", r.get("aprovado")), r2.get("motivo") or r.get("motivo")
-        qc = conferir_reel(final, pasta, base / "bruto", passo)
+        qc = conferir_reel(final, pasta, bruto_qc, passo)
         pedido = conferir_pedido_reel(pedido_itens, pasta, final)
     resumo_ped = ""
     if pedido:

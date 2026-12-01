@@ -199,6 +199,7 @@ PERGUNTAS = ("Recebi, {nome}! 🎬 Antes de editar, me conta como você quer ess
              "6. Zoom e efeitos (mais, menos, nenhum)\n"
              "7. Final: chamada (comente, siga…) e encerramento da marca\n"
              "8. Duração aproximada\n"
+             "9. Quantos cortes tirar deste vídeo (ex.: \"3 cortes\"; sem dizer, sai um reel só)\n"
              "Se tiver mais arquivos (tela do sistema, prints), mande também. Se quiser a edição padrão, responda *padrão*.")
 
 
