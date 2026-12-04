@@ -1951,6 +1951,48 @@ def fim_da_frase(ep_id, fim, teto=8.0, inicio=None, emenda=False, piso=None):
     return com_respiro(k)
 
 
+def esticar_ultima_palavra(transcript, bruto, limiar=-32.0):
+    """(1.87.1) A transcrição do trecho marca o fim da ÚLTIMA palavra de cada trecho cedo demais (CW Cast #84: "expedição" e
+    "fora" acabavam 0,3 s antes da voz): a legenda saía antes da fala e a conferência acusava "palavra apagada". Se a voz
+    continua GRUDADA na palavra até perto do fim do trecho, a palavra vai até onde a voz acaba. Voz depois de um silêncio
+    é outra palavra (pode ter sumido de verdade): não mexe e a conferência continua avisando. Devolve quantas esticou."""
+    import numpy as np
+    arq = Path(transcript)
+    tr = json.loads(arq.read_text(encoding="utf-8"))
+    W_, n = tr.get("words") or [], 0
+    for a, b in ((float(x), float(y)) for x, y in tr.get("ranges") or []):
+        ws = [w for w in W_ if a - 0.02 <= float(w["src"]) < b]
+        if not ws:
+            continue
+        w = max(ws, key=lambda w: float(w["src"]) + float(w["end"]) - float(w["start"]))
+        fim_w = float(w["src"]) + float(w["end"]) - float(w["start"])
+        if b - fim_w < 0.12:
+            continue
+        try:
+            r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", "{:.3f}".format(fim_w), "-t", "{:.3f}".format(b - fim_w),
+                                "-i", str(bruto), "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "-"], capture_output=True, timeout=60)
+            s = np.frombuffer(r.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+        except Exception:
+            continue
+        q = 160   # 10 ms
+        k = len(s) // q
+        if k < 3:
+            continue
+        db = 20 * np.log10(np.sqrt((s[:k * q].reshape(k, q) ** 2).mean(axis=1)) + 1e-9)
+        if not (db[:4] > limiar).any():   # silêncio logo depois da palavra: a voz que vier é outra palavra
+            continue
+        j = 0
+        while j < k and (db[j] > limiar or (db[j:j + 4] > limiar).any()):   # aceita 30 ms de vale (sílaba)
+            j += 1
+        mais = min(j * 0.01, b - fim_w - 0.02)
+        if mais >= 0.05:
+            w["end"] = round(float(w["end"]) + mais, 3)
+            n += 1
+    if n:
+        arq.write_text(json.dumps(tr, ensure_ascii=False), encoding="utf-8")
+    return n
+
+
 def fim_no_silencio(ep_id, fim, piso=None, frente=2.0, tras=1.2):
     """O fim conferido no ÁUDIO do episódio (lote 70 do Glautin, 19/11/2026: "finaliza a grande maioria cortando a fala"; a
     conferência mediu voz a -34 dB no último instante). O tempo das palavras da transcrição do episódio erra por alguns décimos,
@@ -4713,6 +4755,12 @@ def produzir_timeu(c, lote, ep, W, pasta, passo, higgs, janelas="", estilo=None)
         rodar("Pontas e emendas", ["scripts/encaixar_voz.py", "work/{}/plan.json".format(cid)], ok=(0, 1))
         rodar("Pontas e emendas", ["scripts/alinhar_frames.py", cid], ok=(0, 1))
         rodar("Enquadramento", base + ["--atualizar-shots"], ok=(0, 1))
+        try:   # (1.87.1) a última palavra de cada trecho vai até onde a voz acaba (a legenda não sai antes da fala)
+            esticadas = esticar_ultima_palavra(work / "transcript.json", bruto)
+            if esticadas:
+                (pasta / "motor.log").open("a").write("\nlegenda: {} palavra(s) do fim de trecho esticadas até o fim da voz\n".format(esticadas))
+        except Exception as e:
+            (pasta / "motor.log").open("a").write("\nesticar última palavra: {}\n".format(e))
         # revisor de legendas (padrão em todo corte): dicionário do time + IA barata conferem marcas, nomes e termos
         rodar("Revisão das legendas", [AQUI / "legendas.py", "revisar", "work/{}/transcript.json".format(cid),
                                        "--contexto", "{} · corte \"{}\"".format(ep["nome"], c["titulo"])], ok=(0, 1), tempo=300)
