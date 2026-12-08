@@ -1351,11 +1351,14 @@ def lados_negados(itens, pl):
         if i.get("t0") is None or not NEGA_PESSOA.search(texto) or lados_pedidos([i]) or papeis_pedidos([i]):
             continue
         t = float(i["t0"])
-        sh = next((s for s in reversed(shots) if float(s.get("start") or 0) <= t + 0.05), None)
+        k = next((n for n in range(len(shots) - 1, -1, -1) if float(shots[n].get("start") or 0) <= t + 0.05), None)
+        sh = shots[k] if k is not None else None
         cx = sh and sh.get("cx")
         if cx is None or sh.get("stack") or 0.4 <= float(cx) <= 0.6:
             continue   # close ou recorte no meio: trocar de lado não resolve
-        out.append({"t0": t, "t1": t, "lado": "esquerda" if float(cx) > 0.5 else "direita"})
+        # só o shot que o editor viu (não o plano de câmera todo: no #84 a mesma câmera aberta ia de 0 a 66 s e a troca valia o corte inteiro)
+        fim = float(shots[k + 1].get("start") or 0) if k + 1 < len(shots) else float(i.get("t1") or t) + 3.0
+        out.append({"t0": float(sh.get("start") or 0), "t1": max(fim, t + 0.5), "lado": "esquerda" if float(cx) > 0.5 else "direita"})
     return out
 
 
