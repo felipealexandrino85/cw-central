@@ -3438,9 +3438,9 @@ def enquadrar_quem_fala(W, cid, plan, passo, trava, negados=()):
 
 def quem_fala(W, cid, plan, passo, trava, estilo, higgs, lote_id, centrar=False):
     try:
-        try:   # o lado que estava na tela ANTES de medir de novo (é dele que o editor reclamou)
-            negados = lados_negados(trava.itens, json.loads(plan.read_text(encoding="utf-8"))) if trava else []
-        except (OSError, ValueError):
+        try:   # o lado da versão ENTREGUE (a trava fotografa antes do Claude do ajuste mexer): é dele que o editor reclamou
+            negados = lados_negados(trava.itens, (getattr(trava, "antes", None) or {}).get("plan.json")) if trava else []
+        except (OSError, ValueError, TypeError, AttributeError):
             negados = []
         if negados:
             log("quem fala do", cid, ": o editor disse que não é essa pessoa; recorte na pessoa do outro lado em", negados)
