@@ -31,6 +31,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -53,11 +54,30 @@ PROJETO = os.environ.get("CW_WA_PROJETO", "cw-cast-dashboard")
 DIRETO_REMOTO = "/srv/cw-entrada"
 FUSO = "America/Sao_Paulo"
 CENTRAL_URL = os.environ.get("CW_CENTRAL_URL", "https://felipealexandrino85.github.io/cw-studios-central/")
+TIMEOUT_REDE = 20   # (1.87.2) cada chamada à central
+PRAZO_PENDENTES = float(os.environ.get("CW_WA_PRAZO") or 50)   # (1.87.2) 'pendentes' responde em menos de 1 min, mesmo com rede ou Drive travados
+PRAZO = [None]
+ETAPA = ["início"]
+PARCIAL = {"acoes": [], "erros": []}
+TRAVA = threading.Lock()
+
+
+def resta():
+    return float("inf") if PRAZO[0] is None else PRAZO[0] - time.time()
 
 
 def saida(**x):
-    print(json.dumps(x, ensure_ascii=False))
+    with TRAVA:
+        print(json.dumps(x, ensure_ascii=False), flush=True)
     return 0 if x.get("ok", True) else 1
+
+
+def estourou():
+    """O prazo de 'pendentes' acabou com algo pendurado (rede, Drive): devolve o que já tinha e sai."""
+    TRAVA.acquire()
+    print(json.dumps({"ok": False, "erro": "tempo esgotado ({:.0f} s) em: {}; tento de novo na próxima volta".format(PRAZO_PENDENTES + 5, ETAPA[0]),
+                      "acoes": PARCIAL["acoes"], "erros": PARCIAL["erros"]}, ensure_ascii=False), flush=True)
+    os._exit(1)
 
 
 def ler(arq, padrao):
@@ -84,7 +104,7 @@ def rpc(funcao, **params):
     antes = os.environ.get("CW_CENTRAL_TOKEN")
     os.environ["CW_CENTRAL_TOKEN"] = token
     try:
-        return central.rpc(funcao, timeout=30, **params)
+        return central.rpc(funcao, timeout=max(3, min(TIMEOUT_REDE, resta())), **params)
     finally:
         if antes is None:
             os.environ.pop("CW_CENTRAL_TOKEN", None)
@@ -437,6 +457,27 @@ def _video_leve(origem, destino):
     return destino
 
 
+def _leve_em_segundo_plano(origem, destino):
+    parcial = destino.with_name(destino.stem + ".parcial.mp4")
+    if parcial.exists() and time.time() - parcial.stat().st_mtime < 1200:
+        return   # já convertendo
+    parcial.touch()
+    log = open(CASA / "leve.log", "a")
+    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "leve", "--origem", str(origem), "--destino", str(destino)],
+                     stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+
+
+def cmd_leve(a):
+    destino = Path(a.destino)
+    parcial = destino.with_name(destino.stem + ".parcial.mp4")
+    try:
+        _video_leve(Path(a.origem), parcial)
+        os.replace(parcial, destino)
+    finally:
+        parcial.unlink(missing_ok=True)
+    return saida(ok=True, arquivo=str(destino))
+
+
 def resumir(t, n=240):
     """Item do checklist no aviso: inteiro até n caracteres; acima disso, corta numa palavra com "…" (antes: [:90] cortava no meio,
     ex.: "não cortar palavras (")."""
@@ -447,8 +488,13 @@ def resumir(t, n=240):
 
 
 def cmd_pendentes(a):
+    PRAZO[0] = time.time() + PRAZO_PENDENTES
+    vigia = threading.Timer(PRAZO_PENDENTES + 5, estourou)
+    vigia.daemon = True
+    vigia.start()
     est = ler(ESTADO, {})
-    acoes, erros = [], []
+    acoes, erros = PARCIAL["acoes"], PARCIAL["erros"]
+    ETAPA[0] = "envios pelo link"
     if any(r.get("upload") and not r["upload"].get("recebido") for r in est.get("rascunhos", {}).values()):
         try:   # (1.85.0) vídeo que a pessoa subiu pelo link da Central
             ups = {u["codigo"]: u for u in rpc("cw_wa_uploads") or []}
@@ -465,19 +511,25 @@ def cmd_pendentes(a):
                 acoes.append({"place": r["place"], "chave": "link:" + up["codigo"],
                               "texto": "Recebi pelo link {} arquivo{}! 🎬{}".format(n, "s" if n != 1 else "",
                                        "" if r.get("briefing") else " Agora me diga como quer a edição (ou *padrão*).")})
+    ETAPA[0] = "rascunhos parados"
     for numero, r in list(est.get("rascunhos", {}).items()):   # quem mandou e não disse "pronto": começa sozinho
         espera = a.espera if r.get("briefing") else max(a.espera, 900)   # sem briefing respondido, espera 15 min antes de ir no padrão
         if r.get("upload") and not r["upload"].get("recebido"):
             continue   # ainda esperando o vídeo do link
         if r.get("pode") or time.time() - float(r.get("ultimo") or 0) >= espera:
+            if resta() < 25:
+                continue   # pouco tempo nesta volta: copiar para o Drive pode demorar, fica para a próxima
+            ETAPA[0] = "enviar o rascunho de {} para o Drive".format(numero)
             try:
                 _enviar(est, numero)
+                gravar(ESTADO, est)   # já enviado: não reenvia se a volta for cortada depois
                 acoes.append({"place": r["place"], "chave": "inicio:" + r["dir"], "texto": texto_inicio(info())})
             except EsperandoLink:
                 pass   # o Drive deste Mac ainda não trouxe a pasta: tenta na próxima volta
             except Exception as e:
                 erros.append("rascunho de {}: {}".format(numero, e))
     gravar(ESTADO, est)
+    ETAPA[0] = "status dos reels na central"
     try:
         status = rpc("cw_wa_status") or []
     except central.ErroCentral as e:
@@ -498,6 +550,9 @@ def cmd_pendentes(a):
                 ch = "previa:{}:{}".format(c["id"], c.get("atualizado"))
                 if ch in avisados:
                     continue
+                if resta() < 8:
+                    continue   # sem tempo nesta volta: avisa na próxima
+                ETAPA[0] = "prévia do reel {} no Drive".format(c["id"])
                 try:
                     raiz = raiz or raiz_drive()
                     final = raiz / c["final_drive"]
@@ -506,8 +561,11 @@ def cmd_pendentes(a):
                     if web.is_file() and web.stat().st_size <= MAX_WA:
                         leve = Path(a.saida) / "previa-{}.mp4".format(c["id"])
                         shutil.copyfile(web, leve)
-                    elif final.is_file():
-                        leve = _video_leve(final, Path(a.saida) / "previa-{}.mp4".format(c["id"]))
+                    elif final.is_file():   # (1.87.2) sem a prévia leve do servidor: converte em segundo plano e avisa na próxima volta
+                        leve = Path(a.saida) / "previa-{}-{}.mp4".format(c["id"], re.sub(r"\D", "", str(c.get("atualizado")))[-14:])
+                        if not leve.is_file():
+                            _leve_em_segundo_plano(final, leve)
+                            continue
                     else:
                         continue   # o Drive deste Mac ainda não baixou: tenta na próxima volta
                 except Exception as e:
@@ -656,12 +714,15 @@ def main():
     p.add_argument("--arquivo", required=True)
     p = sub.add_parser("subir")
     p.add_argument("--dir", required=True)
+    p = sub.add_parser("leve")   # interno: prévia leve em segundo plano
+    p.add_argument("--origem", required=True)
+    p.add_argument("--destino", required=True)
     p = sub.add_parser("avisado")
     p.add_argument("--chave", action="append", required=True)
     a = ap.parse_args()
     try:
         return {"entrar": cmd_entrar, "receber": cmd_receber, "enviar": cmd_enviar, "pendentes": cmd_pendentes, "avisado": cmd_avisado,
-                "decidir": cmd_decidir, "estado": cmd_estado, "ouvir": cmd_ouvir, "briefing": cmd_briefing, "subir": cmd_subir, "link": cmd_link}[a.cmd](a)
+                "decidir": cmd_decidir, "estado": cmd_estado, "ouvir": cmd_ouvir, "briefing": cmd_briefing, "subir": cmd_subir, "link": cmd_link, "leve": cmd_leve}[a.cmd](a)
     except (central.ErroCentral, RuntimeError, ValueError, OSError, subprocess.SubprocessError) as e:
         return saida(ok=False, erro=str(e))
 

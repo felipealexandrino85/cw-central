@@ -1335,6 +1335,30 @@ def lados_pedidos(itens):
     return out
 
 
+NEGA_PESSOA = re.compile(r"n[ãa]o [ée] (?:ess[ae]|el[ae]|o|a|est[ae])\b[^.;]{0,40}(?:quem|pessoa|fala)|pessoa errada|"
+                         r"mostr\w* (?:quem|a pessoa que) (?:n[ãa]o (?:est[áa] |t[áa] )?fal|s[óo] (?:ouve|escuta|reage))|"
+                         r"quem (?:est[áa] |t[áa] )?falando [ée] (?:o|a) outr|(?:est[áa]|t[áa]) (?:s[óo] )?(?:ouvindo|escutando)", re.I)
+
+
+def lados_negados(itens, pl):
+    """(1.87.2) "não é essa pessoa quem está falando" (0:02), sem dizer o lado: vira o lado OPOSTO ao que estava na tela naquele
+    momento, e o recorte obedece como um lado pedido. Antes o ajuste rodava o mesmo detector e saía igual (#84: 4 rodadas, l105c02–c05).
+    Só vale com o momento marcado e plano aberto recortado num dos lados; lado ou papel dito no pedido mandam."""
+    shots = sorted((pl or {}).get("shots") or [], key=lambda s: float(s.get("start") or 0))
+    out = []
+    for i in itens or []:
+        texto = i.get("pedido") or ""
+        if i.get("t0") is None or not NEGA_PESSOA.search(texto) or lados_pedidos([i]) or papeis_pedidos([i]):
+            continue
+        t = float(i["t0"])
+        sh = next((s for s in reversed(shots) if float(s.get("start") or 0) <= t + 0.05), None)
+        cx = sh and sh.get("cx")
+        if cx is None or sh.get("stack") or 0.4 <= float(cx) <= 0.6:
+            continue   # close ou recorte no meio: trocar de lado não resolve
+        out.append({"t0": t, "t1": t, "lado": "esquerda" if float(cx) > 0.5 else "direita"})
+    return out
+
+
 PAPEL_RX = re.compile(r"\b(?:(host|apresentador[a]?|anfitri[ãa]o|entrevistador[a]?)|(convidad[oa]|entrevistad[oa]|guest))\b", re.I)
 MESMO_ROSTO = 0.55   # SFace entre episódios: a mesma pessoa deu 0,84–0,95 e pessoas diferentes ≤ 0,37 (mapas de 3 episódios, 12/11/2026)
 
@@ -1593,10 +1617,7 @@ REGRAS_BROLL = ("REGRAS DO TIME PARA B-ROLL (obrigatórias): (1) b-roll é sempr
     "sendo dito naquele trecho, num restaurante/delivery brasileiro real. (4) Sem tela de celular ou notebook com texto, número ou gráfico "
     "(a IA escreve letras sem sentido): se precisar de celular, mostre a pessoa e a reação, com a tela de costas; sem logo, marca ou pessoa real. "
     "Ritmo: um momento visual (b-roll ou P&B) em cada janela de 12 s depois do gancho, b-roll de 1,5–3 s; nunca nos últimos 2 s nem sobre frase de impacto. "
-    "{pexels}Gere no Higgsfield (cw-studios › gerar; SEM limite de gerações): uma imagem realista 9:16 sem texto em /higgsfield-ai/soul/v2/standard "
-    "e anime com /kling-video/v2.6/pro/image-to-video (\"duration\": 5, número inteiro: só aceita 5 ou 10) com um prompt de AÇÃO (o que se "
-    "move na cena); ou direto em /kling-video/v2.5-turbo/pro/text-to-video. Acompanhe com status e baixe o mp4 em broll/ com um nome que diga "
-    "a cena. Se uma geração falhar, tente de novo (até 3 vezes). Só use arquivo pronto de broll/ ou de {bib} se for vídeo com movimento, "
+    "{pexels}Só use arquivo pronto de broll/ ou de {bib} se for vídeo com movimento, "
     "combinar com a fala e não estiver na lista de proibidos. Proibidos (já usados em outros cortes): {proibidos}.")
 
 RITMO = """No corte {cid} (pasta {W}), work/{cid}/plan.json está sem MOMENTO VISUAL nestas janelas: {janelas}.
@@ -1614,21 +1635,29 @@ diz o que faltou): {banco}gere no Higgsfield (realista, sem texto); abra a foto 
 hook.media. {regras}
 Mexa só nesses itens de "broll". NÃO renderize nem rode gates. Responda APENAS com JSON: {{"ok": true, "trocou": "uma linha"}}"""
 
+BROLL_HIGGS = ("Gere no Higgsfield (cw-studios › gerar; SEM limite de gerações): uma imagem realista 9:16 sem texto em /higgsfield-ai/soul/v2/standard "
+    "e anime com /kling-video/v2.6/pro/image-to-video (\"duration\": 5, número inteiro: só aceita 5 ou 10) com um prompt de AÇÃO (o que se "
+    "move na cena); ou direto em /kling-video/v2.5-turbo/pro/text-to-video. Acompanhe com status e baixe o mp4 em broll/ com um nome que diga "
+    "a cena. Se uma geração falhar, tente de novo (até 3 vezes). ")
+
+
 def _bancos():
     """Quais bancos grátis o servidor tem (só confere se a chave existe; o valor nunca passa por aqui)."""
     return [n for n, k in (("Pexels", "PEXELS_API_KEY"), ("Pixabay", "PIXABAY_API_KEY")) if os.environ.get(k)]
 
 
 def _pexels():
-    """B-roll: filmagem real e grátis dos bancos ANTES de gerar com IA (pedido do Felipe, 28/10/2026)."""
+    """B-roll: filmagem real e grátis dos bancos ANTES de gerar com IA (pedido do Felipe, 28/10/2026). Com banco no servidor, o b-roll
+    vem SÓ do banco (Felipe, 08/12/2026: o Higgsfield ficou sem crédito e não é preciso para b-roll); sem banco, gera no Higgsfield."""
     b = _bancos()
     if not b:
-        return ""
+        return BROLL_HIGGS
     fb = AQUI / "fotos_banco.py"
     return ("PRIMEIRO procure FILMAGEM REAL e grátis no " + " e no ".join(b) + ": python3 -I {} search \"<cena em inglês>\" --video --orient any --n 10 "
             "(lista fonte:id, tamanho, duração e tags, sem baixar); baixe o escolhido com python3 -I {} get <fonte:id> --dest broll "
             "(é grátis, sem limite). Escolha pelas tags o que mostra a cena da fala; prefira vertical (o horizontal é reenquadrado); confira "
-            "um quadro do mp4 antes de usar; o vídeo do banco também não pode repetir (vale a lista de proibidos). Só se nada servir, ").format(fb, fb)
+            "um quadro do mp4 antes de usar; o vídeo do banco também não pode repetir (vale a lista de proibidos). Tente outras palavras (até 4 buscas) "
+            "antes de desistir. Se nada do banco servir, NÃO gere b-roll no Higgsfield: ponha P&B (\"bw\": true) no shot daquele trecho. ").format(fb, fb)
 
 
 def foto_banco():
@@ -3371,7 +3400,7 @@ def pessoa_pedida(W, cid, plan, pedidos, mapa, passo, trava, higgs, lote_id, cen
     return "; ".join(nao_deu)
 
 
-def enquadrar_quem_fala(W, cid, plan, passo, trava):
+def enquadrar_quem_fala(W, cid, plan, passo, trava, negados=()):
     """Passo final do enquadramento de TODOS os agentes de corte: cada troca de câmera é conferida pela boca de quem fala,
     e o lado pedido pelo editor no ajuste ("quem fala é a pessoa à direita") manda sobre o detector."""
     if trava and trava.livres is not None and "enquadramento" not in trava.areas:
@@ -3379,7 +3408,7 @@ def enquadrar_quem_fala(W, cid, plan, passo, trava):
     base = _base_do_corte(W, cid)
     if not base or not plan.exists():
         return
-    lados = lados_pedidos(trava.itens) if trava else []
+    lados = (lados_pedidos(trava.itens) if trava else []) + list(negados)
     try:
         voz_ok = json.loads((W / "work" / cid / "quem_fala.json").read_text(encoding="utf-8")).get("modo") in ("voz", "mapa")
     except (OSError, ValueError):
@@ -3409,8 +3438,14 @@ def enquadrar_quem_fala(W, cid, plan, passo, trava):
 
 def quem_fala(W, cid, plan, passo, trava, estilo, higgs, lote_id, centrar=False):
     try:
+        try:   # o lado que estava na tela ANTES de medir de novo (é dele que o editor reclamou)
+            negados = lados_negados(trava.itens, json.loads(plan.read_text(encoding="utf-8"))) if trava else []
+        except (OSError, ValueError):
+            negados = []
+        if negados:
+            log("quem fala do", cid, ": o editor disse que não é essa pessoa; recorte na pessoa do outro lado em", negados)
         r = _quem_fala(W, cid, plan, passo, trava, estilo, higgs, lote_id)
-        enquadrar_quem_fala(W, cid, plan, passo, trava)
+        enquadrar_quem_fala(W, cid, plan, passo, trava, negados)
         base = _base_do_corte(W, cid) if centrar and (not trava or trava.livres is None or "enquadramento" in trava.areas) else None
         if base:   # enquadramento novo: depois de decidir QUEM fica no recorte, centraliza pelos ombros
             centralizar(W, cid, plan, base, passo)
