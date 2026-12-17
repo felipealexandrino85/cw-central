@@ -121,6 +121,40 @@ def fim(video):
     return {"voz_ate_o_fim": db_fim >= fala - 8, "db_fim": round(db_fim, 1), "db_fala": round(fala, 1)}
 
 
+def _onda(video, sr=16000):
+    import numpy as np
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(video), "-map", "0:a:0", "-ac", "1", "-ar", str(sr), "-f", "f32le", "-"],
+                       capture_output=True, timeout=300)
+    return np.frombuffer(r.stdout, dtype=np.float32).astype(np.float64)
+
+
+def som_mudou(antes, depois, t0=None, t1=None, sr=16000):
+    """(1.87.6) O som mudou entre duas versões do mesmo corte? Tira uma da outra: a voz, igual nas duas, some.
+    t0/t1 = o momento do pedido (olha 1,5 s em volta); None = o vídeo todo. "igual" | "mudou" | None (não dá para dizer: duração
+    diferente, sem áudio, ou sobra pequena demais para separar trilha baixa de recodificação). Se ficou bom, só ouvindo."""
+    import numpy as np
+    a, d = _onda(antes, sr), _onda(depois, sr)
+    if min(len(a), len(d)) < 2 * sr or abs(len(a) - len(d)) > 0.15 * sr:
+        return None
+    q = sr // 10
+    k = min(len(a), len(d)) // q
+    A, D = a[:k * q].reshape(k, q), d[:k * q].reshape(k, q)
+    ini, fim_ = (0, k) if t0 is None else (max(0, int((t0 - 1.5) * 10)), min(k, int(((t1 if t1 is not None else t0) + 2.5) * 10)))
+    if fim_ - ini < 5:
+        return None
+    rms = lambda x: 20 * np.log10(np.sqrt((x ** 2).mean(axis=1)) + 1e-9)
+    sobra = rms(D - A)[ini:fim_]
+    if np.percentile(sobra, 95) < -75:   # mesmo som, saído do mesmo render: a sobra é zero
+        return "igual"
+    ganhos = [np.dot(x, y) / np.dot(x, x) for x, y in zip(A, D) if np.dot(x, x) > q * 1e-5]
+    ganho = float(np.median(ganhos)) if ganhos else 1.0   # volume geral diferente não conta como mudança da trilha
+    sobra = rms(D - ganho * A)[ini:fim_]
+    forte = (sobra > -58) & (sobra > np.maximum(rms(D), rms(ganho * A))[ini:fim_] - 20)
+    if t0 is None:
+        forte[-5:] = False   # o fim do arquivo muda com a recodificação
+    return "mudou" if int(forte.sum()) >= 2 else None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["flash", "fim"])

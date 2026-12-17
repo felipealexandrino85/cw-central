@@ -3863,6 +3863,68 @@ def medicoes(video, pedido, mapa=None, frases=None, work=None):
     return ("\nMEDIÇÕES AUTOMÁTICAS DO VÍDEO NOVO (medidas, não estimadas; pesam mais que a impressão de um quadro):\n" + "\n".join(linhas)) if linhas else ""
 
 
+def itens_de_som(itens):
+    """Itens do ajuste que só se conferem ouvindo (trilha, efeito, volume). Fala cortada no fim tem medida própria (PEDE_FIM)."""
+    som = {"trilha", "audio"}
+    return [i for i in itens or [] if "trilha" in i["areas"]
+            or ("audio" in i["areas"] and i["areas"] <= som | {"corte"} and not PEDE_FIM.search(i["pedido"] or ""))]
+
+
+def conferir_som(c, video, itens):
+    """(1.87.6) Quadro não tem som: o pedido de trilha era sempre "não atendido" e a esteira refazia à toa (CW Cast #56, 17/12/2026).
+    Compara o áudio com o da versão anterior. Devolve (igual, ouvir): os itens em que nada mudou e os que alguém precisa ouvir."""
+    antes = Path(c.get("arquivo") or "")
+    igual, ouvir = [], []
+    for i in itens:
+        r = None
+        try:
+            if antes.is_file() and antes.resolve() != Path(video).resolve():
+                import qc_video
+                r = qc_video.som_mudou(antes, video, i["t0"], i["t1"])
+        except Exception as e:
+            log("medição do som falhou:", e)
+        # com outra área no item, o acerto pode ter sido na imagem: som igual não prova que faltou fazer
+        (igual if r == "igual" and i["areas"] <= {"trilha", "audio"} else ouvir).append(dict(i, som=r))
+    return igual, ouvir
+
+
+def trilha_antes_depois(c, work):
+    """O que mudou na trilha entre o plano da versão anterior e o de agora, para quem vai ouvir ("a trilha entrava em 4,0 s e agora entra em 9,4 s")."""
+    arq = Path(c.get("arquivo") or "")
+    try:
+        a, d = [json.loads(f.read_text(encoding="utf-8")).get("music") or {} for f in (arq.parent / arq.stem / "plan.json", Path(work) / "plan.json")]
+        seg = lambda x: "{:.1f} s".format(float(x)).replace(".", ",")
+        partes = []
+        if a.get("file") and d.get("file") and a["file"] != d["file"]:
+            partes.append("a música foi trocada")
+        if a.get("start") is not None and d.get("start") is not None and abs(float(a["start"]) - float(d["start"])) >= 0.1:
+            partes.append("a trilha entrava em {} e agora entra em {}".format(seg(a["start"]), seg(d["start"])))
+        if a.get("db") is not None and d.get("db") is not None and abs(float(a["db"]) - float(d["db"])) >= 0.5:
+            partes.append("a trilha ficou mais " + ("alta" if float(d["db"]) > float(a["db"]) else "baixa"))
+        return "; ".join(partes)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return ""
+
+
+def julgar_som(r, itens, som, igual, ouvir, plano=""):
+    """Junta a medida do som à resposta dos quadros. r["ouvir"] = o resto do pedido ficou, falta alguém ouvir (não refaz o vídeo)."""
+    nome = lambda i: (_mm(i["t0"]) + " " if i["t0"] is not None else "") + "\"" + (i["pedido"] or "")[:80] + "\""
+    if len(som) == len(itens) and all(i["areas"] <= {"trilha", "audio", "corte"} for i in som):
+        r["atendido"], r["motivo"] = True, ""   # só som: o que a IA achou dos quadros não vale
+    visual = bool(r.get("atendido"))
+    notas = [r["motivo"]] if r.get("motivo") else []
+    if ouvir:
+        mudou = all(i["som"] == "mudou" for i in ouvir)
+        notas.insert(0 if visual else len(notas), "ouça " + "; ".join(nome(i) for i in ouvir)
+                     + " ({})".format(plano or ("o som mudou em relação à versão anterior" if mudou else "não deu para medir a mudança")))
+    if igual:
+        notas.insert(0, "o som ficou igual ao da versão anterior em " + "; ".join(nome(i) for i in igual))
+    r["motivo"] = ". ".join(notas)
+    r["ouvir"] = visual and not igual and bool(ouvir)
+    r["atendido"] = visual and not igual and not ouvir
+    return r
+
+
 def conferir_ajuste(c, video, pasta, prints, passo, transcript=None, extra=()):
     """O Claude olha os quadros do trecho e diz se o pedido foi atendido. Devolve o dict da resposta."""
     passo("Conferindo se o ajuste foi atendido")
@@ -3880,6 +3942,12 @@ def conferir_ajuste(c, video, pasta, prints, passo, transcript=None, extra=()):
                 "com b-roll quando a pessoa pedida não estava na imagem), e não pela medição de quem fala.")
     if duv:
         med += "\nAVISO: " + duv + "."
+    itens = itens_ajuste(c.get("ajuste"))
+    som = itens_de_som(itens)
+    igual, ouvir = conferir_som(c, video, som) if som else ([], [])
+    if som:
+        med += ("\nSOM: trilha, efeito e volume são conferidos à parte, pelo áudio. NÃO julgue o som (quadro não tem som) nem dê false por causa "
+                "dele: \"atendido\" vale só para o que se vê. Se o pedido for só de som, responda true.")
     try:
         r = json_final(claude(CONFERE.format(titulo=c["titulo"], pedido=c.get("ajuste"), prints=texto_prints(prints),
                                              quadros=", ".join(str(q) for q in quadros))
@@ -3887,15 +3955,20 @@ def conferir_ajuste(c, video, pasta, prints, passo, transcript=None, extra=()):
                                  "legenda em todo o corte, não só nos quadros):\n" + leg if leg else "") + med, pasta, "sonnet", ao_passo=passo, limite=600))
     except Exception as e:
         r = {"atendido": False, "motivo": "não consegui conferir ({})".format(e)}
+    if som:
+        r = julgar_som(r, itens, som, igual, ouvir, trilha_antes_depois(c, work) if any("trilha" in i["areas"] for i in ouvir) else "")
+        if ouvir:
+            med += "\nO som destes itens já foi mexido, NÃO mexa nele de novo: " + "; ".join(i["pedido"] for i in ouvir)
     r["_medicoes"] = med
     return r
 
 
 def registrar_conferencia(c, r, cid, work=None):
-    ok = bool(r.get("atendido"))
-    srv("corte", id=c["id"], ajuste_conferido="sim" if ok else "nao", ajuste_nota=(r.get("motivo") or "")[:500])
+    ok, ouvir = bool(r.get("atendido")), bool(r.get("ouvir")) and not r.get("atendido")
+    # "confira de ouvido" vai como "nao" no banco: assim não entra na aprovação automática (a Central mostra pelo começo da nota)
+    srv("corte", id=c["id"], ajuste_conferido="sim" if ok else "nao", ajuste_nota=(("CONFIRA DE OUVIDO: " if ouvir else "") + (r.get("motivo") or ""))[:500])
     if work:   # pedido não atendido vai para a prévia MARCADO (antes ia calado; l46c03 e l46c05, 12/11/2026)
-        Path(work, "conferencia.json").write_text(json.dumps({"atendido": ok, "motivo": r.get("motivo") or ""}, ensure_ascii=False), encoding="utf-8")
+        Path(work, "conferencia.json").write_text(json.dumps({"atendido": ok, "ouvir": ouvir, "motivo": r.get("motivo") or ""}, ensure_ascii=False), encoding="utf-8")
     destino = (r.get("destino") or "estilo").lower()
     try:
         if destino == "dicionario" and (r.get("certo") or "").strip():   # nome próprio vai para o dicionário das legendas, não para a receita
@@ -5060,7 +5133,7 @@ def produzir_timeu(c, lote, ep, W, pasta, passo, higgs, janelas="", estilo=None)
         if edicoes_ia or falhou_leg:   # a conferência julga o que foi para a IA e a troca de legenda que não apareceu no vídeo
             c = dict(c, ajuste="\n".join(texto_edicao(o) for o in (edicoes_ia or []) + [o for o in falhou_leg if o not in (edicoes_ia or [])]))
         r = conferir_ajuste(c, final, pasta, prints, passo, work / "transcript.json", meios_broll())
-        if not r.get("atendido"):
+        if not r.get("atendido") and not r.get("ouvir"):   # só falta ouvir: refazer gastava render e podia estragar a trilha certa
             passo("O ajuste não ficou bom: corrigindo de novo")
             claude(CORRIGE_TIMEU.format(cid=cid, W=W, ref=ref) + "\nO PEDIDO DO EDITOR AINDA NÃO FOI ATENDIDO (mexa só nestes itens): "
                    + (texto_itens(trava.itens) if trava else c["ajuste"])
@@ -5080,11 +5153,12 @@ def produzir_timeu(c, lote, ep, W, pasta, passo, higgs, janelas="", estilo=None)
         def fechar_conferencia(r):
             resta, usados = higgs_restante(lote)
             if mec_falhas:   # edição mecânica que não ficou: a conferência não pode dizer "atendido"
-                r["atendido"] = False
+                r["atendido"] = r["ouvir"] = False
                 r["motivo"] = "NÃO FICOU no vídeo: " + "; ".join(mec_falhas) + ". " + (r.get("motivo") or "")
-            if not r.get("atendido") and higgs and resta <= 0:   # o time vê a causa real na Central
+            if not r.get("atendido") and not r.get("ouvir") and higgs and resta <= 0:   # o time vê a causa real na Central
                 r["motivo"] = "Orçamento de Higgsfield do lote acabou ({}/{}), então não deu para gerar b-roll novo. {}".format(usados, higgs, r.get("motivo") or "")
             if nao_deu:
+                r["ouvir"] = False
                 r["motivo"] = "Do pedido de quem aparece, não deu: {}. {}".format(nao_deu, r.get("motivo") or "")
             registrar_conferencia(c, r, cid, work)
         fechar_conferencia(r)
@@ -6029,7 +6103,9 @@ def produzir_reel(item, pasta, passo):
         r_conf = conferir_ajuste(c, final, pasta, prints, passo)
         nao = [x for x in pedido if x["status"] == "nao_feito"]
         if nao:
-            r_conf["atendido"] = False
+            r_conf["atendido"] = r_conf["ouvir"] = False
+        elif r_conf.get("ouvir") and pedido and all(x["status"] == "feito" for x in pedido):   # o reel mede a trilha item por item
+            r_conf["atendido"] = True
         r_conf["motivo"] = ("Pedido item por item:\n" + resumo_ped + "\n" if resumo_ped else "") + (r_conf.get("motivo") or "")
         registrar_conferencia(c, r_conf, cid)
     enviar_folha(c, pasta, qc, modo=modo, corrigiu=corrigiu, desfeito=desfeito, tempo_s=round(time.time() - inicio),
@@ -6121,7 +6197,7 @@ def entregar_previa(c, final, previa, cid, legenda, pasta, aviso=None, graves=No
     try:   # a conferência disse que o pedido não foi atendido: o aviso vem primeiro
         conf = json.loads((Path(final).parent.parent / "work" / cid / "conferencia.json").read_text(encoding="utf-8"))
         if not conf.get("atendido"):
-            aviso = "PEDIDO DE AJUSTE NÃO ATENDIDO ({})".format((conf.get("motivo") or "sem motivo").strip()[:220]) + ("; " + aviso if aviso else "")
+            aviso = ("CONFIRA O SOM DE OUVIDO ({})" if conf.get("ouvir") else "PEDIDO DE AJUSTE NÃO ATENDIDO ({})").format((conf.get("motivo") or "sem motivo").strip()[:220]) + ("; " + aviso if aviso else "")
     except (OSError, ValueError):
         pass
     try:   # defeito grave que sobrou nos gates (legenda fora da fala, palavra cortada): marcado, não entra na aprovação automática
