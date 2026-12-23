@@ -103,8 +103,23 @@ def rpc(funcao, **params):
         raise central.ErroCentral("o robô do WhatsApp ainda não entrou: rode 'wa_reels.py entrar' com o token do editor Robô WhatsApp")
     antes = os.environ.get("CW_CENTRAL_TOKEN")
     os.environ["CW_CENTRAL_TOKEN"] = token
-    try:
-        return central.rpc(funcao, timeout=max(3, min(TIMEOUT_REDE, resta())), **params)
+    limite = max(3, min(TIMEOUT_REDE, resta()))
+    res = {}
+
+    def chamar():
+        try:
+            res["ok"] = central.rpc(funcao, timeout=limite, **params)
+        except Exception as e:
+            res["erro"] = e
+    try:   # (1.87.7) teto para a chamada inteira: resposta que pinga aos poucos não segura a volta
+        t = threading.Thread(target=chamar, daemon=True)
+        t.start()
+        t.join(limite + 2)
+        if t.is_alive():
+            raise central.ErroCentral("timeout de rede: a central não respondeu {} em {:.0f} s".format(funcao, limite))
+        if "erro" in res:
+            raise res["erro"]
+        return res.get("ok")
     finally:
         if antes is None:
             os.environ.pop("CW_CENTRAL_TOKEN", None)
